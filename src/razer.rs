@@ -142,6 +142,11 @@ impl Drop for Guard<'_> {
     }
 }
 
+/// True when a supported Razer mouse is plugged in (enumeration only, no I/O).
+pub fn present() -> bool {
+    HidApi::new().is_ok_and(|api| api.device_list().any(|i| i.vendor_id() == RAZER_VID && MODELS.iter().any(|m| m.pid == i.product_id())))
+}
+
 pub struct Razer {
     dev: HidDevice,
     lock: Lock,

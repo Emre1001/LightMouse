@@ -334,7 +334,7 @@
     }).catch(function (e) {
       setSaveState('err');
       toast(errorText(e), true);
-      return reloadProfiles().then(render);
+      return reloadProfiles().then(render).catch(function () { S.connected = false; render(); });
     }).finally(function () {
       saving = false;
       if (queued || dirty.size) { queued = false; flush(); }
@@ -503,6 +503,8 @@
 
   // ------------------------------------------------------------------ render
   function render() {
+    // A macro recording must not outlive its editor: its key capture would swallow all typing.
+    if (recording) recording.finish();
     syncNav();
     updateDeviceCard();
     updateHeader();
@@ -559,15 +561,30 @@
       });
       out.push(b);
     }
-    if (caps().vendor === 'razer') {
-      out.push(h('div', { class: 'banner', role: 'note' }, icon('info'),
-        h('div', { class: 'banner-text' }, h('p', { class: 'banner-body', text: t('razer.note') }))));
-    }
+    if (caps().vendor === 'razer') out.push(deviceCard());
     if (S.status && !S.status.onboard) {
       out.push(h('div', { class: 'banner warn', role: 'note' }, icon('warn'),
         h('div', { class: 'banner-text' }, h('p', { class: 'banner-title', text: t('hostmode.title') }), h('p', { class: 'banner-body', text: t('hostmode.body') }))));
     }
     return out;
+  }
+
+  // Razer: the mouse itself, with what LightMouse can and cannot set on it.
+  function deviceCard() {
+    var st = S.status || {};
+    var art = MouseArt.build({ model: 'viper' });
+    var b = st.battery;
+    var facts = [
+      [t('device.connection'), st.wired ? t('link.usb') : t('link.hyperspeed')],
+      [t('device.battery'), b == null ? t('battery.unknown') : (st.charging ? t('battery.charging', { level: b }) : t('battery.level', { level: b }))],
+      [t('device.firmware'), st.firmware || '—']
+    ];
+    return h('section', { class: 'card device-hero' },
+      h('div', { class: 'device-hero-art' }, art.svg),
+      h('div', { class: 'device-hero-text' },
+        h('h2', { class: 'card-title', text: deviceName() }),
+        h('dl', { class: 'device-facts' }, facts.map(function (f) { return [h('dt', { text: f[0] }), h('dd', { class: 'num', text: f[1] })]; })),
+        h('p', { class: 'card-hint', text: t('razer.note') })));
   }
 
   // ------------------------------------------------------------------ DPI page
@@ -1076,7 +1093,7 @@
       }
       document.addEventListener('keydown', kd, true);
       document.addEventListener('keyup', ku, true);
-      recording = { stop: function () {
+      recording = { finish: function () { stop(); }, stop: function () {
         document.removeEventListener('keydown', kd, true);
         document.removeEventListener('keyup', ku, true);
         // Release anything still held so the mouse never leaves a key stuck down.
@@ -1500,7 +1517,7 @@
     }
     var cfg = null;
     var handlers = {
-      init: function () { return { config: cfg || S.cfg, version: '1.1.0', mode: 'installed' }; },
+      init: function () { return { config: cfg || S.cfg, version: '1.1.1', mode: 'installed' }; },
       status: function () {
         if (razer) return { name: 'Razer Viper V3 Pro', wired: false, battery: 64, charging: false, firmware: 'v1.3', onboard: true, current: 1, dpi_now: 800,
           caps: { vendor: 'razer', profiles: false, buttons: false, lighting: false, dpi_min: 100, dpi_max: 35000, dpi_step: 50, stages: 5, rates: [125, 250, 500, 1000, 2000, 4000, 8000], sleep_min: 60, sleep_max: 900 } };

@@ -362,8 +362,15 @@ pub enum Device {
 }
 
 impl Device {
-    /// Opens a supported Logitech mouse, otherwise a Razer Viper V3.
+    /// Opens a supported Logitech mouse, otherwise a Razer Viper V3. A Razer that is
+    /// plugged in is tried first: probing a Logitech receiver that only serves a
+    /// keyboard can take seconds, finding no Razer takes none.
     pub fn open(sw_id: u8, notify: Option<Sender<Vec<u8>>>) -> Result<Device> {
+        if razer::present() {
+            if let Ok(r) = Razer::open() {
+                return Ok(Device::Razer(r));
+            }
+        }
         let logi = match Mouse::open(sw_id, notify) {
             Ok(m) => return Ok(Device::Logi(m)),
             Err(e) => e,
@@ -503,11 +510,19 @@ impl Device {
                 if next != old {
                     r.set_stages(&next)?;
                 }
-                if r.rate().ok() != Some(p.rate) {
-                    r.set_rate(p.rate)?;
+                match r.rate() {
+                    Ok(v) if v == p.rate => {}
+                    Ok(_) => r.set_rate(p.rate)?,
+                    // Unreadable rate: still try, but a model without it must not fail the save.
+                    Err(_) => {
+                        let _ = r.set_rate(p.rate);
+                    }
                 }
-                if r.idle().ok() != Some(p.sleep_s) {
-                    r.set_idle(p.sleep_s)?;
+                // Only models that report a sleep timer get one written.
+                if let Ok(v) = r.idle() {
+                    if v != p.sleep_s {
+                        r.set_idle(p.sleep_s)?;
+                    }
                 }
             }
         }

@@ -391,7 +391,12 @@ svg { flex-shrink: 0; }
 .m-shell { fill: url(#lm-shell); }
 .m-facet { fill: none; stroke: rgb(255 255 255 / 0.07); stroke-width: 1.2; }
 .m-seam { fill: none; stroke: #0b0c0e; stroke-width: 1.6; }
-.m-spine { fill: #1d1f23; stroke: #0b0c0e; stroke-width: 1.2; }
+.m-spine { fill: url(#lm-spine); stroke: #0b0c0e; stroke-width: 1.2; }
+.m-rear { fill: #17181b; }
+.m-ind { fill: #2fd4c4; opacity: 0.85; }
+.m-housing { fill: #0f1012; stroke: #050506; stroke-width: 1; }
+.m-dpi-led { fill: #3cff5c; filter: drop-shadow(0 0 3px #3cff5c); }
+.m-wheel-rubber { fill: url(#lm-rubber); }
 .m-slot { fill: #0c0d0f; }
 .m-ribs { stroke: rgb(0 0 0 / 0.45); stroke-width: 1.2; pointer-events: none; }
 .m-mode { fill: #2a2d32; stroke: #0b0c0e; stroke-width: 1; }
@@ -642,3 +647,11 @@ svg { flex-shrink: 0; }
 .tray-preview .tp-line { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; }
 .tray-preview .tp-fill { fill: currentColor; }
 .tray-opt[aria-checked="true"] .tray-preview .tp-fill { fill: var(--accent); }
+
+/* Razer: device card with the drawing */
+.device-hero { display: grid; grid-template-columns: 132px minmax(0, 1fr); gap: 24px; align-items: center; }
+.device-hero-art .mouse-svg { width: 132px; max-width: 132px; display: block; }
+.device-hero-text { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.device-facts { display: grid; grid-template-columns: max-content 1fr; gap: 6px 18px; margin: 0; font-size: 13px; }
+.device-facts dt { color: var(--text-muted); }
+.device-facts dd { margin: 0; color: var(--text); }

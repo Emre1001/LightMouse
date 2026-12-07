@@ -321,5 +321,8 @@ I18n.register("de", {
   "about.mode.installed": "Installiert. Deinstallieren über Windows-Einstellungen › Apps.",
   "about.mode.standalone": "Einzelne exe ohne Installation.",
   "razer.note": "Razer Viper V3: Diese Maus hat keine LEDs, und ihre Tastenbelegung ist nicht offengelegt. LightMouse stellt DPI, Abfragerate, Akku und Ruhezustand ein.",
-  "err.unsupported": "Das kann diese Maus nicht."
+  "err.unsupported": "Das kann diese Maus nicht.",
+  "device.connection": "Verbindung",
+  "device.battery": "Akku",
+  "device.firmware": "Firmware"
 }, { name: "Deutsch" });

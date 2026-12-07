@@ -1,6 +1,6 @@
 [package]
 name = "lightmouse"
-version = "1.1.0"
+version = "1.1.1"
 edition = "2021"
 description = "Lightweight control panel for the Logitech G502 X PLUS and Razer Viper V3"
 license = "AGPL-3.0-or-later"

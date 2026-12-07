@@ -321,5 +321,8 @@ I18n.register("tr", {
   "about.mode.installed": "Kurulu. Windows Ayarları › Uygulamalar üzerinden kaldırılabilir.",
   "about.mode.standalone": "Kurulumsuz tek exe.",
   "razer.note": "Razer Viper V3: Bu farede LED yok ve tuş ataması belgelenmemiş. LightMouse DPI, yoklama hızı, pil ve uyku ayarlarını yapar.",
-  "err.unsupported": "Bu fare bunu yapamaz."
+  "err.unsupported": "Bu fare bunu yapamaz.",
+  "device.connection": "Ba\u011flant\u0131",
+  "device.battery": "Pil",
+  "device.firmware": "Yazılım"
 }, { name: "Türkçe" });

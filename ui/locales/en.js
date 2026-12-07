@@ -321,5 +321,8 @@ I18n.register("en", {
   "about.mode.installed": "Installed. Uninstall from Windows Settings › Apps.",
   "about.mode.standalone": "Single exe, not installed.",
   "razer.note": "Razer Viper V3: this mouse has no LEDs and its button mapping is not documented. LightMouse sets DPI, polling rate, battery and sleep.",
-  "err.unsupported": "This mouse cannot do that."
+  "err.unsupported": "This mouse cannot do that.",
+  "device.connection": "Connection",
+  "device.battery": "Battery",
+  "device.firmware": "Firmware"
 }, { name: "English" });
