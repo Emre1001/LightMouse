@@ -336,7 +336,17 @@ impl Mouse {
         self.write_verified(sector, &rom, &base)
     }
 
-    /// Live DPI (not stored), used while dragging a slider.
+    /// Live report rate through 0x8060, if the mouse accepts it in onboard mode.
+    pub fn apply_rate(&mut self, hz: u16) -> Result<()> {
+        if self.t.feature(f::REPORT_RATE)? == 0 || hz == 0 {
+            return Ok(());
+        }
+        let interval = (1000 / hz.clamp(125, 1000)) as u8;
+        self.t.call(f::REPORT_RATE, 0x20, &[interval])?;
+        Ok(())
+    }
+
+    /// Live DPI (not stored): applies a stored value right away.
     pub fn preview_dpi(&mut self, dpi: u16) -> Result<()> {
         let d = dpi.to_be_bytes();
         self.t.call(f::ADJUSTABLE_DPI, 0x30, &[0, d[0], d[1]])?;
@@ -473,10 +483,18 @@ impl Device {
         let s = p.sector;
         match self {
             Device::Logi(m) => {
+                let dpi = p.dpi.get(p.dpi_default as usize).copied();
+                let rate = p.rate;
                 m.write_profile(p)?;
-                // Reload so changes to the running profile apply at once.
                 if m.current_profile().ok() == Some(s) {
+                    // Selecting the profile that is already active is ignored by some
+                    // firmware, so the new values would only apply after a profile
+                    // switch. Push DPI and report rate to the sensor directly as well.
                     let _ = m.set_current(s);
+                    if let Some(d) = dpi {
+                        let _ = m.preview_dpi(d);
+                    }
+                    let _ = m.apply_rate(rate);
                 }
             }
             Device::Razer(r) => {
