@@ -85,6 +85,11 @@ pub fn spawn_self(arg: Option<&str>) {
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
 pub fn set_autostart(enabled: bool) {
+    set_autostart_cmd(&exe_path(), enabled);
+}
+
+/// Autostart entry for `exe --tray` (or removes it).
+pub fn set_autostart_cmd(exe: &str, enabled: bool) {
     unsafe {
         let mut key: HKEY = null_mut();
         let path = wide(RUN_KEY);
@@ -93,7 +98,7 @@ pub fn set_autostart(enabled: bool) {
         }
         let name = wide("LightMouse");
         if enabled {
-            let cmd = wide(&format!("\"{}\" --tray", exe_path()));
+            let cmd = wide(&format!("\"{exe}\" --tray"));
             RegSetValueExW(key, name.as_ptr(), 0, REG_SZ, cmd.as_ptr() as *const u8, (cmd.len() * 2) as u32);
         } else {
             RegDeleteValueW(key, name.as_ptr());
@@ -146,8 +151,14 @@ pub fn window_exe(hwnd: HWND) -> Option<String> {
     }
 }
 
-pub fn foreground_exe() -> Option<String> {
-    unsafe { window_exe(GetForegroundWindow()) }
+/// "de", "tr" or "en" from the Windows display language.
+pub fn system_lang() -> String {
+    let id = unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() };
+    match id & 0x3ff {
+        0x07 => "de".into(),
+        0x1f => "tr".into(),
+        _ => "en".into(),
+    }
 }
 
 /// Visible top-level windows as (exe, title), one per exe.

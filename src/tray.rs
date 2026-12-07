@@ -4,8 +4,8 @@
 //! HID++ notifications and a 5-minute battery timer. No polling loops.
 
 use crate::config::{self, Config};
-use crate::device::Mouse;
-use crate::hidpp::{feature as f, Error};
+use crate::device::Device;
+use crate::hidpp::{event_number, feature as f, Error};
 use crate::win::{self, wide};
 use std::ptr::{null, null_mut};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -48,7 +48,6 @@ enum Cmd {
 }
 
 struct Ctx {
-    hwnd: HWND,
     state: Arc<Mutex<State>>,
     tx: Sender<Cmd>,
     cfg: Config,
@@ -69,6 +68,11 @@ fn with_ctx<R>(f: impl FnOnce(&mut Ctx) -> R) -> Option<R> {
 pub fn run() {
     if !win::single_instance("Local\\LightMouse.Tray") {
         return;
+    }
+    // Keeps the autostart entry pointing at this exe after it was moved or updated.
+    let cfg = config::load();
+    if cfg.autostart && cfg.tray {
+        win::set_autostart(true);
     }
     unsafe {
         let hinst = GetModuleHandleW(null());
@@ -93,7 +97,7 @@ pub fn run() {
             std::thread::spawn(move || device_thread(rx, notify_tx, state, h));
         }
         CTX.get_or_init(|| Mutex::new(None));
-        *CTX.get().unwrap().lock().unwrap() = Some(Ctx { hwnd, state, tx, cfg: config::load(), rule_active: false, warned: 0, icon: null_mut() });
+        *CTX.get().unwrap().lock().unwrap() = Some(Ctx { state, tx, cfg: config::load(), rule_active: false, warned: 0, icon: null_mut() });
 
         add_icon(hwnd);
         SetTimer(hwnd, TIMER_BATTERY, 5 * 60 * 1000, None);
@@ -123,11 +127,11 @@ fn device_thread(rx: Receiver<Cmd>, notify_tx: Sender<Cmd>, state: Arc<Mutex<Sta
             }
         }
     });
-    let mut mouse: Option<Mouse> = None;
+    let mut mouse: Option<Device> = None;
     let mut pending_profile: Option<u16> = None;
     loop {
         if mouse.is_none() {
-            if let Ok(m) = Mouse::open(SW_ID, Some(raw_tx.clone())) {
+            if let Ok(m) = Device::open(SW_ID, Some(raw_tx.clone())) {
                 mouse = Some(m);
                 refresh(&mut mouse, &state, &mut pending_profile);
                 post();
@@ -154,7 +158,10 @@ fn device_thread(rx: Receiver<Cmd>, notify_tx: Sender<Cmd>, state: Arc<Mutex<Sta
                 }
             }
             Cmd::Notify(r) => {
-                let Some(m) = mouse.as_mut() else { continue };
+                let Some(m) = mouse.as_mut().and_then(|d| d.logi()) else { continue };
+                if r.len() < 7 {
+                    continue;
+                }
                 if r[0] == 0x10 && r[2] == 0x41 {
                     // Mouse woke up or went to sleep.
                     let awake = r[4] & 0x40 == 0;
@@ -166,9 +173,11 @@ fn device_thread(rx: Receiver<Cmd>, notify_tx: Sender<Cmd>, state: Arc<Mutex<Sta
                     let battery = m.t.feature(f::UNIFIED_BATTERY).unwrap_or(0);
                     let onboard = m.t.feature(f::ONBOARD_PROFILES).unwrap_or(0);
                     let mut s = state.lock().unwrap();
-                    if battery != 0 && r[2] == battery {
+                    if event_number(&r) != 0 {
+                        // Not a battery or profile-changed event (e.g. DPI changed).
+                    } else if battery != 0 && r[2] == battery {
                         s.battery = Some(r[4].min(100));
-                        s.charging = matches!(r[6], 1 | 2 | 3);
+                        s.charging = matches!(r[6], 1..=3);
                     } else if onboard != 0 && r[2] == onboard {
                         s.current = u16::from_be_bytes([r[4], r[5]]);
                     }
@@ -179,7 +188,7 @@ fn device_thread(rx: Receiver<Cmd>, notify_tx: Sender<Cmd>, state: Arc<Mutex<Sta
     }
 }
 
-fn handle_err(e: Error, mouse: &mut Option<Mouse>, state: &Arc<Mutex<State>>) {
+fn handle_err(e: Error, mouse: &mut Option<Device>, state: &Arc<Mutex<State>>) {
     match e {
         // Asleep: the receiver is still there, the mouse will announce itself.
         Error::Timeout => state.lock().unwrap().awake = false,
@@ -193,7 +202,7 @@ fn handle_err(e: Error, mouse: &mut Option<Mouse>, state: &Arc<Mutex<State>>) {
     }
 }
 
-fn refresh(mouse: &mut Option<Mouse>, state: &Arc<Mutex<State>>, pending: &mut Option<u16>) {
+fn refresh(mouse: &mut Option<Device>, state: &Arc<Mutex<State>>, pending: &mut Option<u16>) {
     let Some(m) = mouse.as_mut() else { return };
     let _ = m.ensure_onboard();
     if let Some(p) = pending.take() {
@@ -201,16 +210,7 @@ fn refresh(mouse: &mut Option<Mouse>, state: &Arc<Mutex<State>>, pending: &mut O
     }
     let result = (|| -> crate::hidpp::Result<State> {
         let st = m.status()?;
-        let (_, dir) = m.directory()?;
-        let mut profiles = vec![];
-        for (sector, enabled) in dir {
-            if !enabled {
-                continue;
-            }
-            let bytes = m.read_sector(sector)?;
-            let p = crate::profile::decode(&bytes, sector, true, false);
-            profiles.push((sector, p.name));
-        }
+        let profiles = m.profile_names()?;
         Ok(State { connected: true, awake: true, name: st.name, battery: st.battery, charging: st.charging, current: st.current, profiles })
     })();
     match result {
@@ -224,6 +224,10 @@ fn refresh(mouse: &mut Option<Mouse>, state: &Arc<Mutex<State>>, pending: &mut O
 
 unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, hwnd: HWND, _: i32, _: i32, _: u32, _: u32) {
     let Some(exe) = win::window_exe(hwnd) else { return };
+    // Our own window or tray menu: keep the profile the game had, so it can be edited.
+    if exe == "lightmouse.exe" || exe.starts_with("lightmouse") {
+        return;
+    }
     with_ctx(|c| {
         if !c.cfg.auto_switch || c.cfg.rules.is_empty() {
             return;
@@ -330,7 +334,7 @@ struct Strings {
 }
 
 fn strings(lang: &str) -> Strings {
-    let lang = if lang == "system" { system_lang() } else { lang.to_string() };
+    let lang = if lang == "system" { win::system_lang() } else { lang.to_string() };
     match lang.as_str() {
         "de" => Strings {
             open: "LightMouse öffnen",
@@ -340,7 +344,7 @@ fn strings(lang: &str) -> Strings {
             asleep: "im Ruhezustand",
             charging: "lädt",
             low_title: "Akku fast leer",
-            low_body: "Deine G502 X PLUS hat noch {} %. Zeit zum Laden.",
+            low_body: "Deine {name} hat noch {} %. Zeit zum Laden.",
         },
         "tr" => Strings {
             open: "LightMouse'u aç",
@@ -350,7 +354,7 @@ fn strings(lang: &str) -> Strings {
             asleep: "uyku modunda",
             charging: "şarj oluyor",
             low_title: "Pil azaldı",
-            low_body: "G502 X PLUS'ında %{} pil kaldı. Şarj etme zamanı.",
+            low_body: "{name} faresinde %{} pil kaldı. Şarj etme zamanı.",
         },
         _ => Strings {
             open: "Open LightMouse",
@@ -360,26 +364,15 @@ fn strings(lang: &str) -> Strings {
             asleep: "asleep",
             charging: "charging",
             low_title: "Battery low",
-            low_body: "Your G502 X PLUS is at {} %. Time to charge.",
+            low_body: "Your {name} is at {} %. Time to charge.",
         },
-    }
-}
-
-fn system_lang() -> String {
-    unsafe {
-        let id = windows_sys::Win32::Globalization::GetUserDefaultUILanguage();
-        match id & 0x3ff {
-            0x07 => "de".into(),
-            0x1f => "tr".into(),
-            _ => "en".into(),
-        }
     }
 }
 
 // ---------------------------------------------------------------- icon + menu
 
 fn tooltip(s: &State, t: &Strings) -> String {
-    let name = if s.name.is_empty() { "G502 X PLUS".to_string() } else { s.name.clone() };
+    let name = if s.name.is_empty() { "LightMouse".to_string() } else { s.name.clone() };
     if !s.connected {
         return format!("LightMouse · {}", t.offline);
     }
@@ -409,7 +402,7 @@ unsafe fn add_icon(hwnd: HWND) {
     let mut n = nid(hwnd);
     n.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     n.uCallbackMessage = WM_TRAY;
-    n.hIcon = make_icon(None, false, false);
+    n.hIcon = make_icon(None, false, false, battery_style());
     copy_wide(&mut n.szTip, "LightMouse");
     Shell_NotifyIconW(NIM_ADD, &n);
     n.Anonymous.uVersion = NOTIFYICON_VERSION_4;
@@ -428,11 +421,15 @@ unsafe fn remove_icon(hwnd: HWND) {
 }
 
 unsafe fn update_icon(hwnd: HWND) {
-    let Some((s, lang, warn, warned)) = with_ctx(|c| (c.state.lock().unwrap().clone(), c.cfg.lang.clone(), c.cfg.battery_warn, c.warned)) else { return };
+    let Some((s, lang, warn, warned, style)) =
+        with_ctx(|c| (c.state.lock().unwrap().clone(), c.cfg.lang.clone(), c.cfg.battery_warn, c.warned, c.cfg.tray_icon == "battery"))
+    else {
+        return;
+    };
     let t = strings(&lang);
     let mut n = nid(hwnd);
     n.uFlags = NIF_ICON | NIF_TIP | NIF_SHOWTIP;
-    n.hIcon = make_icon(if s.connected { s.battery } else { None }, s.charging, s.connected);
+    n.hIcon = make_icon(if s.connected { s.battery } else { None }, s.charging, s.connected, style);
     copy_wide(&mut n.szTip, &tooltip(&s, &t));
     // Low-battery balloon, once at 15 % and once at 5 %.
     let mut new_warned = warned;
@@ -442,7 +439,8 @@ unsafe fn update_icon(hwnd: HWND) {
             n.uFlags |= NIF_INFO;
             n.dwInfoFlags = NIIF_WARNING;
             copy_wide(&mut n.szInfoTitle, t.low_title);
-            copy_wide(&mut n.szInfo, &t.low_body.replace("{}", &b.to_string()));
+            let name = if s.name.is_empty() { "Maus".to_string() } else { s.name.clone() };
+            copy_wide(&mut n.szInfo, &t.low_body.replace("{name}", &name).replace("{}", &b.to_string()));
         }
         new_warned = level;
     } else if s.charging {
@@ -487,11 +485,26 @@ unsafe fn show_menu(hwnd: HWND) {
     DestroyMenu(menu);
 }
 
-/// Draws a mouse outline whose body fills up with the battery level.
-/// Anti-aliased with a signed distance field, so it is crisp at every DPI.
-unsafe fn make_icon(level: Option<u8>, charging: bool, connected: bool) -> HICON {
+fn battery_style() -> bool {
+    with_ctx(|c| c.cfg.tray_icon == "battery").unwrap_or(true)
+}
+
+/// Signed distance to a rounded rectangle centred on (cx, cy) with half size (hx, hy).
+fn rrect(fx: f32, fy: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
+    let qx = (fx - cx).abs() - (hx - r);
+    let qy = (fy - cy).abs() - (hy - r);
+    (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r
+}
+
+/// Tray icon: either a battery or a mouse outline, filled up to the battery
+/// level. No digits. Anti-aliased with signed distance fields, crisp at every DPI.
+unsafe fn make_icon(level: Option<u8>, charging: bool, connected: bool, battery: bool) -> HICON {
     let size = GetSystemMetrics(SM_CXSMICON).max(16) as usize;
-    let n = size as f32;
+    let px = if battery { battery_pixels(size, level, charging, connected) } else { mouse_pixels(size, level, charging, connected) };
+    pixels_to_icon(size, &px)
+}
+
+fn colors(level: Option<u8>, charging: bool) -> ([f32; 3], [f32; 3]) {
     let light = win::taskbar_light();
     let ink: [f32; 3] = if light { [24.0, 26.0, 30.0] } else { [240.0, 242.0, 245.0] };
     let fill: [f32; 3] = match level {
@@ -499,6 +512,58 @@ unsafe fn make_icon(level: Option<u8>, charging: bool, connected: bool) -> HICON
         Some(b) if b <= 15 => [255.0, 96.0, 96.0],
         _ => ink,
     };
+    (ink, fill)
+}
+
+/// Premultiplied BGRA.
+fn pixel(c: [f32; 3], a: f32) -> u32 {
+    let pa = (a * 255.0) as u32;
+    let ch = |v: f32| ((v * a) as u32).min(255);
+    (pa << 24) | (ch(c[0]) << 16) | (ch(c[1]) << 8) | ch(c[2])
+}
+
+/// A horizontal battery with a cap on the right; the cell fills from the left.
+fn battery_pixels(size: usize, level: Option<u8>, charging: bool, connected: bool) -> Vec<u32> {
+    let n = size as f32;
+    let (ink, fill) = colors(level, charging);
+    let stroke = (n / 14.0).max(1.25);
+    let gap = (n / 16.0).max(1.0);
+    let cap_w = (n * 0.09).max(1.5);
+    let (hx, hy) = ((n - cap_w - 2.0) / 2.0, n * 0.27);
+    let (cx, cy) = (1.0 + hx, n / 2.0);
+    let r = (n * 0.12).max(1.5);
+    let frac = level.map(|b| (b as f32 / 100.0).clamp(0.0, 1.0)).unwrap_or(0.0);
+    // At least a sliver, so 3 % is still visible.
+    let frac = if level.is_some() { frac.max(0.08) } else { 0.0 };
+    let inner_l = cx - hx + stroke + gap;
+    let inner_r = cx + hx - stroke - gap;
+    let fill_r = inner_l + (inner_r - inner_l) * frac;
+    let alpha = if connected { 1.0 } else { 0.45 };
+    let mut px = vec![0u32; size * size];
+    for y in 0..size {
+        for x in 0..size {
+            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+            let d = rrect(fx, fy, cx, cy, hx, hy, r);
+            let ring = (0.5 - ((d + stroke / 2.0).abs() - stroke / 2.0)).clamp(0.0, 1.0) * alpha;
+            let capd = rrect(fx, fy, cx + hx + cap_w / 2.0, cy, cap_w / 2.0, hy * 0.45, cap_w * 0.45);
+            let cap = (0.5 - capd).clamp(0.0, 1.0) * alpha * if fx > cx + hx { 1.0 } else { 0.0 };
+            let inside = (-(d + stroke + gap) + 0.5).clamp(0.0, 1.0);
+            let level_a = ((fill_r - fx) + 0.5).clamp(0.0, 1.0);
+            let body = inside * level_a;
+            let line = ring.max(cap);
+            let a = line.max(body);
+            if a > 0.0 {
+                px[y * size + x] = pixel(if body > line { fill } else { ink }, a);
+            }
+        }
+    }
+    px
+}
+
+/// A mouse outline whose body fills up with the battery level.
+fn mouse_pixels(size: usize, level: Option<u8>, charging: bool, connected: bool) -> Vec<u32> {
+    let n = size as f32;
+    let (ink, fill) = colors(level, charging);
     let (cx, cy) = (n / 2.0, n / 2.0);
     let (hx, hy) = (n * 0.29, n * 0.45);
     let r = hx;
@@ -513,10 +578,7 @@ unsafe fn make_icon(level: Option<u8>, charging: bool, connected: bool) -> HICON
     for y in 0..size {
         for x in 0..size {
             let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-            let qx = (fx - cx).abs() - (hx - r);
-            let qy = (fy - cy).abs() - (hy - r);
-            let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
-            let d = outside + qx.max(qy).min(0.0) - r;
+            let d = rrect(fx, fy, cx, cy, hx, hy, r);
             let ring = (0.5 - ((d + stroke / 2.0).abs() - stroke / 2.0)).clamp(0.0, 1.0) * outline_alpha;
             // Wheel slit: short line from the top edge down the middle.
             let slit = if (fx - cx).abs() < stroke / 2.0 + 0.5 && fy > cy - hy && fy < cy - hy * 0.35 {
@@ -532,13 +594,13 @@ unsafe fn make_icon(level: Option<u8>, charging: bool, connected: bool) -> HICON
             if a <= 0.0 {
                 continue;
             }
-            let c = if body > line { fill } else { ink };
-            let pa = (a * 255.0) as u32;
-            // Premultiplied BGRA.
-            let ch = |v: f32| ((v * a) as u32).min(255);
-            px[y * size + x] = (pa << 24) | (ch(c[0]) << 16) | (ch(c[1]) << 8) | ch(c[2]);
+            px[y * size + x] = pixel(if body > line { fill } else { ink }, a);
         }
     }
+    px
+}
+
+unsafe fn pixels_to_icon(size: usize, px: &[u32]) -> HICON {
     let mut bi: BITMAPINFO = std::mem::zeroed();
     bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
     bi.bmiHeader.biWidth = size as i32;
@@ -560,3 +622,4 @@ unsafe fn make_icon(level: Option<u8>, charging: bool, connected: bool) -> HICON
     DeleteObject(mask);
     icon
 }
+

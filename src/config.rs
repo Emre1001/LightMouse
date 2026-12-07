@@ -1,4 +1,5 @@
-//! Settings in %APPDATA%\LightMouse\config.json. Mouse settings live on the mouse.
+//! Settings in %APPDATA%\LightMouse\config.json (portable: LightMouse-data next to
+//! the exe). Mouse settings live on the mouse.
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -22,6 +23,8 @@ pub struct Config {
     /// Profile used when no rule matches (0 = leave as is).
     pub fallback_profile: u16,
     pub welcomed: bool,
+    /// Tray icon shape: "battery" or "mouse". Both show the level without digits.
+    pub tray_icon: String,
 }
 
 impl Default for Config {
@@ -36,16 +39,23 @@ impl Default for Config {
             rules: vec![],
             fallback_profile: 1,
             welcomed: false,
+            tray_icon: "battery".into(),
         }
     }
 }
 
 pub fn dir() -> PathBuf {
+    if let Some(p) = crate::setup::portable_dir() {
+        return p;
+    }
     let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
     base.join("LightMouse")
 }
 
 pub fn local_dir() -> PathBuf {
+    if let Some(p) = crate::setup::portable_dir() {
+        return p;
+    }
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
     base.join("LightMouse")
 }

@@ -1,11 +1,13 @@
-//! High-level G502 X PLUS operations on top of the HID++ transport.
+//! High-level mouse operations. `Mouse` is the Logitech G502 X PLUS on top of
+//! HID++; `Device` hides whether a Logitech or a Razer mouse is connected.
 //!
 //! Every flash write follows the same pattern as OpenMouse's driver:
 //! read the sector, check its CRC, change only what is modelled, write,
 //! read back and compare, and restore the original bytes on any failure.
 
 use crate::hidpp::{feature as f, Error, Result, Transport};
-use crate::profile::{self, Binding, Profile, SECTOR_SIZE};
+use crate::profile::{self, Binding, Lighting, Profile, SECTOR_SIZE};
+use crate::razer::{self, Razer, Stages};
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::sync::mpsc::Sender;
@@ -22,6 +24,42 @@ const FN_WRITE_END: u8 = 0x80;
 /// ROM copy of the factory profile.
 const ROM_FACTORY: u16 = 0x0101;
 
+/// What the connected mouse can do; the window hides everything else.
+#[derive(Serialize, Clone, Debug)]
+pub struct Caps {
+    pub vendor: &'static str,
+    /// Five onboard profiles, enable/disable, reset, per-program switching.
+    pub profiles: bool,
+    pub buttons: bool,
+    pub lighting: bool,
+    pub dpi_min: u16,
+    pub dpi_max: u16,
+    pub dpi_step: u16,
+    pub stages: u8,
+    pub rates: Vec<u16>,
+    /// Range of `Profile::sleep_s` in seconds.
+    pub sleep_min: u16,
+    pub sleep_max: u16,
+}
+
+impl Default for Caps {
+    fn default() -> Self {
+        Caps {
+            vendor: "logitech",
+            profiles: true,
+            buttons: true,
+            lighting: true,
+            dpi_min: profile::DPI_MIN,
+            dpi_max: profile::DPI_MAX,
+            dpi_step: profile::DPI_STEP,
+            stages: 5,
+            rates: profile::RATES.to_vec(),
+            sleep_min: profile::POWERSAVE_MIN,
+            sleep_max: profile::POWERSAVE_MAX,
+        }
+    }
+}
+
 #[derive(Serialize, Clone, Debug, Default)]
 pub struct Status {
     pub name: String,
@@ -32,7 +70,11 @@ pub struct Status {
     pub onboard: bool,
     pub current: u16,
     pub dpi_now: u16,
+    pub caps: Caps,
 }
+
+/// Raw directory sector plus its (sector, enabled) entries.
+pub type Directory = (Vec<u8>, Vec<(u16, bool)>);
 
 pub struct Mouse {
     pub t: Transport,
@@ -66,7 +108,7 @@ impl Mouse {
             if b[4] <= 100 {
                 s.battery = Some(b[4]);
             }
-            s.charging = matches!(b[6], 1 | 2 | 3);
+            s.charging = matches!(b[6], 1..=3);
         }
         if let Ok(fw) = self.t.call(f::FIRMWARE, 0x10, &[1]) {
             let prefix = String::from_utf8_lossy(&fw[5..8]).to_string();
@@ -93,12 +135,6 @@ impl Mouse {
         }
         out.truncate(len);
         Ok(String::from_utf8_lossy(&out).into_owned())
-    }
-
-    /// Battery only, for the tray.
-    pub fn battery(&mut self) -> Result<(u8, bool)> {
-        let b = self.t.call(f::UNIFIED_BATTERY, 0x10, &[])?;
-        Ok((b[4].min(100), matches!(b[6], 1 | 2 | 3)))
     }
 
     /// Hands control back to the mouse's own memory (G HUB leaves it in host mode).
@@ -168,7 +204,8 @@ impl Mouse {
         result
     }
 
-    pub fn directory(&mut self) -> Result<(Vec<u8>, Vec<(u16, bool)>)> {
+    /// Raw directory sector and its (sector, enabled) entries.
+    pub fn directory(&mut self) -> Result<Directory> {
         let d = self.read_sector(0)?;
         if !profile::crc_ok(&d) {
             return Err(Error::Protocol("directory-crc".into()));
@@ -304,5 +341,185 @@ impl Mouse {
         let d = dpi.to_be_bytes();
         self.t.call(f::ADJUSTABLE_DPI, 0x30, &[0, d[0], d[1]])?;
         Ok(())
+    }
+}
+
+// ---------------------------------------------------------------- any mouse
+
+pub enum Device {
+    Logi(Mouse),
+    Razer(Razer),
+}
+
+impl Device {
+    /// Opens a supported Logitech mouse, otherwise a Razer Viper V3.
+    pub fn open(sw_id: u8, notify: Option<Sender<Vec<u8>>>) -> Result<Device> {
+        let logi = match Mouse::open(sw_id, notify) {
+            Ok(m) => return Ok(Device::Logi(m)),
+            Err(e) => e,
+        };
+        match Razer::open() {
+            Ok(r) => Ok(Device::Razer(r)),
+            // Report the Logitech reason (e.g. unsupported format) when there is no Razer.
+            Err(Error::NotFound) => Err(logi),
+            Err(e) if matches!(logi, Error::NotFound) => Err(e),
+            Err(_) => Err(logi),
+        }
+    }
+
+    pub fn logi(&mut self) -> Option<&mut Mouse> {
+        match self {
+            Device::Logi(m) => Some(m),
+            Device::Razer(_) => None,
+        }
+    }
+
+    pub fn status(&mut self) -> Result<Status> {
+        match self {
+            Device::Logi(m) => m.status(),
+            Device::Razer(r) => {
+                let mut s = Status {
+                    name: r.model.name.into(),
+                    wired: !r.model.wireless,
+                    onboard: true,
+                    current: 1,
+                    caps: Caps {
+                        vendor: "razer",
+                        profiles: false,
+                        buttons: false,
+                        lighting: false,
+                        dpi_min: 100,
+                        dpi_max: r.model.dpi_max,
+                        dpi_step: 50,
+                        stages: razer::MAX_STAGES as u8,
+                        rates: r.rates(),
+                        sleep_min: razer::IDLE_MIN,
+                        sleep_max: razer::IDLE_MAX,
+                    },
+                    ..Default::default()
+                };
+                // The firmware answers even when the mouse itself is out of range.
+                s.firmware = r.firmware()?;
+                match r.battery() {
+                    Ok((b, c)) => {
+                        s.battery = Some(b);
+                        s.charging = c;
+                    }
+                    Err(Error::Timeout) => return Err(Error::Timeout),
+                    Err(_) => {}
+                }
+                s.dpi_now = r.dpi_now().unwrap_or(0);
+                Ok(s)
+            }
+        }
+    }
+
+    pub fn ensure_onboard(&mut self) -> Result<()> {
+        match self {
+            Device::Logi(m) => m.ensure_onboard(),
+            Device::Razer(_) => Ok(()),
+        }
+    }
+
+    pub fn set_current(&mut self, sector: u16) -> Result<()> {
+        match self {
+            Device::Logi(m) => m.set_current(sector),
+            Device::Razer(_) => Ok(()),
+        }
+    }
+
+    pub fn profiles(&mut self) -> Result<Vec<Profile>> {
+        match self {
+            Device::Logi(m) => m.profiles(),
+            Device::Razer(r) => {
+                let st = r.stages()?;
+                let rate = r.rate().unwrap_or(1000);
+                let sleep = r.idle().unwrap_or(300);
+                Ok(vec![Profile {
+                    sector: 1,
+                    enabled: true,
+                    active: true,
+                    name: String::new(),
+                    rate,
+                    dpi_default: st.active as u8,
+                    dpi_shift: 0,
+                    dpi: st.dpi,
+                    buttons: vec![],
+                    gshift: vec![],
+                    lighting: Lighting { effect: "off".into(), color: "#38cdd8".into(), speed: 4000, brightness: 100 },
+                    idle_light: "off".into(),
+                    sleep_s: sleep,
+                }])
+            }
+        }
+    }
+
+    /// (sector, name) of every enabled profile, for the tray menu.
+    pub fn profile_names(&mut self) -> Result<Vec<(u16, String)>> {
+        let Device::Logi(m) = self else { return Ok(vec![]) };
+        let (_, dir) = m.directory()?;
+        let mut out = vec![];
+        for (sector, enabled) in dir {
+            if enabled {
+                let bytes = m.read_sector(sector)?;
+                out.push((sector, profile::decode(&bytes, sector, true, false).name));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Stores `p` and returns the stored state.
+    pub fn save_profile(&mut self, p: Profile) -> Result<Option<Profile>> {
+        let s = p.sector;
+        match self {
+            Device::Logi(m) => {
+                m.write_profile(p)?;
+                // Reload so changes to the running profile apply at once.
+                if m.current_profile().ok() == Some(s) {
+                    let _ = m.set_current(s);
+                }
+            }
+            Device::Razer(r) => {
+                let old = r.stages()?;
+                let next = Stages { dpi: p.dpi.clone(), active: (p.dpi_default as usize).min(p.dpi.len().saturating_sub(1)), base: old.base };
+                if next != old {
+                    r.set_stages(&next)?;
+                }
+                if r.rate().ok() != Some(p.rate) {
+                    r.set_rate(p.rate)?;
+                }
+                if r.idle().ok() != Some(p.sleep_s) {
+                    r.set_idle(p.sleep_s)?;
+                }
+            }
+        }
+        Ok(self.profiles()?.into_iter().find(|x| x.sector == s))
+    }
+
+    pub fn set_enabled(&mut self, sector: u16, enabled: bool) -> Result<()> {
+        match self {
+            Device::Logi(m) => m.set_enabled(sector, enabled),
+            Device::Razer(_) => Err(Error::Protocol("unsupported".into())),
+        }
+    }
+
+    pub fn reset_profile(&mut self, sector: u16) -> Result<()> {
+        match self {
+            Device::Logi(m) => {
+                m.reset_profile(sector)?;
+                if m.current_profile().ok() == Some(sector) {
+                    let _ = m.set_current(sector);
+                }
+                Ok(())
+            }
+            Device::Razer(_) => Err(Error::Protocol("unsupported".into())),
+        }
+    }
+
+    pub fn preview_dpi(&mut self, dpi: u16) -> Result<()> {
+        match self {
+            Device::Logi(m) => m.preview_dpi(dpi),
+            Device::Razer(r) => r.preview_dpi(dpi),
+        }
     }
 }

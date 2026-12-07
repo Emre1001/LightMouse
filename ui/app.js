@@ -27,13 +27,29 @@
 
   // ------------------------------------------------------------------ state
   var S = {
-    cfg: { theme: 'system', lang: 'system', tray: true, autostart: false, battery_warn: true, auto_switch: true, rules: [], fallback_profile: 1, welcomed: false },
-    version: '', connected: null, unsupported: null, link: true, status: null,
+    cfg: { theme: 'system', lang: 'system', tray: true, autostart: false, battery_warn: true, auto_switch: true, rules: [], fallback_profile: 1, welcomed: false, tray_icon: 'battery' },
+    version: '', mode: '', connected: null, unsupported: null, link: true, status: null,
     profiles: [], editing: null, page: 'dpi', layer: 'buttons', selBtn: null, selStage: null, tab: null,
     recordDelays: true
   };
   var PAGES = ['dpi', 'buttons', 'lighting', 'profiles', 'settings'];
   var t = function (k, p) { return I18n.t(k, p); };
+  var DEFAULT_CAPS = { vendor: 'logitech', profiles: true, buttons: true, lighting: true, dpi_min: 100, dpi_max: 25600, dpi_step: 50, stages: 5, rates: [125, 250, 500, 1000], sleep_min: 10, sleep_max: 300 };
+  // What the connected mouse can do; pages and controls it lacks are hidden.
+  function caps() { return (S.status && S.status.caps) || DEFAULT_CAPS; }
+  function pageAvailable(page) {
+    var c = caps();
+    if (page === 'buttons') return c.buttons;
+    if (page === 'lighting') return c.lighting;
+    if (page === 'profiles') return c.profiles;
+    return true;
+  }
+  function deviceName() { return (S.status && S.status.name) || 'G502 X PLUS'; }
+  function fmtDuration(sec) {
+    if (sec < 60) return t('time.s', { n: sec });
+    var m = Math.floor(sec / 60), r = sec % 60;
+    return r ? t('time.minsec', { m: m, s: r }) : t('time.min', { n: m });
+  }
   var $ = function (id) { return document.getElementById(id); };
 
   // ------------------------------------------------------------------ DOM helpers
@@ -139,7 +155,11 @@
       wrap.appendChild(b);
       return b;
     });
-    function place(b) { thumb.style.width = b.offsetWidth + 'px'; thumb.style.transform = 'translateX(' + (b.offsetLeft - 3) + 'px)'; thumb.style.left = '3px'; }
+    // Also follows a button that wrapped onto a second line (many polling rates).
+    function place(b) {
+      thumb.style.width = b.offsetWidth + 'px'; thumb.style.height = b.offsetHeight + 'px';
+      thumb.style.transform = 'translate(' + (b.offsetLeft - 3) + 'px, ' + (b.offsetTop - 3) + 'px)'; thumb.style.left = '3px';
+    }
     requestAnimationFrame(function () {
       var cur = buttons.find(function (x) { return x.getAttribute('aria-checked') === 'true'; });
       if (cur) { thumb.style.transition = 'none'; place(cur); thumb.offsetWidth; thumb.style.transition = ''; } else thumb.style.opacity = '0';
@@ -270,7 +290,7 @@
   function errorText(e) {
     var m = (e && e.message) || '';
     var map = { 'disconnected': 'err.disconnected', 'timeout': 'err.timeout', 'verify-failed': 'err.verify', 'no-macro-space': 'err.macrospace',
-      'macro-too-long': 'err.macrolong', 'last-profile': 'err.lastprofile', 'profile-crc': 'err.crc', 'directory-crc': 'err.crc' };
+      'macro-too-long': 'err.macrolong', 'last-profile': 'err.lastprofile', 'profile-crc': 'err.crc', 'directory-crc': 'err.crc', 'unsupported': 'err.unsupported' };
     var key = Object.keys(map).find(function (k) { return m.indexOf(k) >= 0; });
     return key ? t(map[key]) : t('err.generic', { detail: m });
   }
@@ -323,7 +343,7 @@
   // Keep local edits, but take macro storage locations the device assigned.
   function mergeStored(local, stored) {
     ['buttons', 'gshift'].forEach(function (layer) {
-      stored[layer].forEach(function (b, i) {
+      (stored[layer] || []).forEach(function (b, i) {
         var l = local[layer][i];
         if (l && l.kind === 'macro' && b.kind === 'macro') l.sector = b.sector;
       });
@@ -353,10 +373,41 @@
       var a = activeSector();
       if (a) S.editing = a;
       render();
-    }).catch(function (e) {
-      if ((e.message || '').indexOf('disconnected') >= 0) { S.connected = false; render(); }
-      else { S.connected = false; render(); }
+    }).catch(function () {
+      S.connected = false; render();
     });
+  }
+
+  // Every 10 s: retry when the device is there but did not answer (asleep while
+  // loading), and once a minute refresh Razer battery, which sends no events.
+  var tick = 0, loading = false;
+  setInterval(function () {
+    tick++;
+    if (saving || document.hidden || loading) return;
+    if (S.present && !S.connected && !S.unsupported) {
+      loading = true;
+      loadAll().finally(function () { loading = false; });
+      return;
+    }
+    if (S.connected && caps().vendor === 'razer' && tick % 6 === 0) {
+      lm.call('status').then(function (st) { S.status = st; updateDeviceCard(); }).catch(function () {});
+    }
+  }, 10000);
+
+  function syncNav() {
+    var moved = false;
+    document.querySelectorAll('.nav-item').forEach(function (b) {
+      var hide = !pageAvailable(b.dataset.page);
+      if (b.hidden !== hide) { b.hidden = hide; moved = true; }
+    });
+    if (!pageAvailable(S.page)) {
+      S.page = 'dpi';
+      document.querySelectorAll('.nav-item').forEach(function (b) {
+        if (b.dataset.page === 'dpi') b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
+      });
+      moved = true;
+    }
+    if (moved) placeIndicator(false);
   }
 
   // ------------------------------------------------------------------ chrome: sidebar + header
@@ -364,7 +415,7 @@
     var card = $('device-card');
     card.hidden = !S.connected;
     if (!S.connected || !S.status) return;
-    $('device-card-name').textContent = S.status.name || 'G502 X PLUS';
+    $('device-card-name').textContent = deviceName();
     var dot = $('link-dot');
     dot.className = 'dot ' + (S.link ? 'on' : 'sleep');
     var b = S.status.battery;
@@ -372,7 +423,7 @@
     fill.style.width = (b == null ? 0 : b) + '%';
     fill.className = S.status.charging ? 'charging' : (b != null && b <= 15 ? 'low' : '');
     $('battery-text').textContent = b == null ? t('battery.unknown') : (S.status.charging ? t('battery.charging', { level: b }) : t('battery.level', { level: b }));
-    $('link-text').textContent = !S.link ? t('link.sleep') : (S.status.wired ? t('link.usb') : t('link.wireless'));
+    $('link-text').textContent = !S.link ? t('link.sleep') : (S.status.wired ? t('link.usb') : t(caps().vendor === 'razer' ? 'link.hyperspeed' : 'link.wireless'));
   }
 
   function updateHeader() {
@@ -383,10 +434,11 @@
     if (S.page === 'settings') sub = t('page.settings.sub', { version: S.version });
     else if (S.page === 'profiles') sub = t('page.profiles.sub');
     else if (S.page === 'lighting') sub = t('page.lighting.sub');
+    else if (p && !caps().profiles) sub = t('page.dpi.sub.device', { device: deviceName() });
     else if (p) sub = t('page.' + S.page + '.sub', { profile: profileName(p) });
     $('page-sub').textContent = S.connected || S.page === 'settings' ? sub : '';
     var sw = $('profile-switch');
-    sw.hidden = !(S.connected && p) || S.page === 'settings' || S.page === 'profiles';
+    sw.hidden = !(S.connected && p) || !caps().profiles || S.page === 'settings' || S.page === 'profiles';
     if (p) $('profile-switch-name').textContent = p.name ? profileIndex(p) + ' · ' + p.name : String(profileIndex(p));
   }
 
@@ -451,6 +503,7 @@
 
   // ------------------------------------------------------------------ render
   function render() {
+    syncNav();
     updateDeviceCard();
     updateHeader();
     var page = $('page');
@@ -460,6 +513,7 @@
     if (S.connected === null) { page.appendChild(skeleton()); return; }
     if (!S.connected) { page.appendChild(connectState(false)); return; }
     if (!cur()) { page.appendChild(skeleton()); return; }
+    if (!pageAvailable(S.page)) S.page = 'dpi';
     var view = { dpi: pageDpi, buttons: pageButtons, lighting: pageLighting, profiles: pageProfiles }[S.page]();
     page.appendChild(view);
     stagger(page);
@@ -497,13 +551,17 @@
     if (!S.cfg.welcomed) {
       var dismiss = h('button', { type: 'button', class: 'btn btn-sm', text: t('welcome.ok') });
       var b = h('div', { class: 'banner', role: 'note' }, icon('info'),
-        h('div', { class: 'banner-text' }, h('p', { class: 'banner-title', text: t('welcome.title') }), h('p', { class: 'banner-body', text: t('welcome.body') })),
+        h('div', { class: 'banner-text' }, h('p', { class: 'banner-title', text: t('welcome.title') }), h('p', { class: 'banner-body', text: t('welcome.body', { device: deviceName() }) })),
         dismiss);
       dismiss.addEventListener('click', function () {
         S.cfg.welcomed = true; saveConfig();
         Motion.exit(b, { to: 'top', remove: true });
       });
       out.push(b);
+    }
+    if (caps().vendor === 'razer') {
+      out.push(h('div', { class: 'banner', role: 'note' }, icon('info'),
+        h('div', { class: 'banner-text' }, h('p', { class: 'banner-body', text: t('razer.note') }))));
     }
     if (S.status && !S.status.onboard) {
       out.push(h('div', { class: 'banner warn', role: 'note' }, icon('warn'),
@@ -516,16 +574,20 @@
   // Piecewise scale: 100–4000 (where almost everyone plays) gets 62 % of the track, linear;
   // 4000–25600 shares the rest on a log scale.
   var KNEE = 4000, KNEE_POS = 0.62;
+  function dpiMax() { return caps().dpi_max; }
+  function dpiMin() { return caps().dpi_min; }
   function dpiToPos(v) {
-    if (v <= KNEE) return KNEE_POS * (v - 100) / (KNEE - 100);
-    return KNEE_POS + (1 - KNEE_POS) * Math.log(v / KNEE) / Math.log(25600 / KNEE);
+    var lo = dpiMin();
+    if (v <= KNEE) return KNEE_POS * (v - lo) / (KNEE - lo);
+    return KNEE_POS + (1 - KNEE_POS) * Math.log(v / KNEE) / Math.log(dpiMax() / KNEE);
   }
   function posToDpi(p) {
     p = Math.min(1, Math.max(0, p));
-    var v = p <= KNEE_POS ? 100 + (p / KNEE_POS) * (KNEE - 100) : KNEE * Math.pow(25600 / KNEE, (p - KNEE_POS) / (1 - KNEE_POS));
+    var lo = dpiMin();
+    var v = p <= KNEE_POS ? lo + (p / KNEE_POS) * (KNEE - lo) : KNEE * Math.pow(dpiMax() / KNEE, (p - KNEE_POS) / (1 - KNEE_POS));
     return snapDpi(v);
   }
-  function snapDpi(v) { v = Math.round(v / 50) * 50; return Math.max(100, Math.min(25600, v)); }
+  function snapDpi(v) { var st = caps().dpi_step; v = Math.round(v / st) * st; return Math.max(dpiMin(), Math.min(dpiMax(), v)); }
 
   function pageDpi() {
     var p = cur();
@@ -539,7 +601,7 @@
     var track = h('div', { class: 'dpi-track' });
     var fill = h('div', { class: 'dpi-fill' });
     track.appendChild(fill);
-    [100, 1000, 2000, 3000, 4000, 8000, 16000, 25600].forEach(function (v) {
+    [100, 1000, 2000, 3000, 4000, 8000, 16000].filter(function (v) { return v < dpiMax() * 0.8; }).concat([dpiMax()]).forEach(function (v) {
       var tk = h('span', { class: 'dpi-tick num', text: v >= 1000 ? I18n.number(v / 1000, { maximumFractionDigits: 1 }) + 'k' : String(v) });
       tk.style.left = dpiToPos(v) * 100 + '%';
       track.appendChild(tk);
@@ -551,11 +613,11 @@
       fill.style.left = lo * 100 + '%'; fill.style.width = (hi - lo) * 100 + '%';
     }
     p.dpi.forEach(function (v, i) {
-      var k = h('button', { type: 'button', class: 'dpi-knob', role: 'slider', 'aria-valuemin': '100', 'aria-valuemax': '25600', 'aria-valuenow': String(v), 'aria-label': t('dpi.stage', { n: i + 1 }) },
+      var k = h('button', { type: 'button', class: 'dpi-knob', role: 'slider', 'aria-valuemin': String(dpiMin()), 'aria-valuemax': String(dpiMax()), 'aria-valuenow': String(v), 'aria-label': t('dpi.stage', { n: i + 1 }) },
         h('span', { class: 'dpi-knob-label', text: String(v) }));
       k.style.left = dpiToPos(v) * 100 + '%';
       if (i === p.dpi_default) k.classList.add('default');
-      if (i === p.dpi_shift) k.classList.add('shift');
+      if (i === p.dpi_shift && caps().vendor !== 'razer') k.classList.add('shift');
       if (i === S.selStage) k.classList.add('selected');
       var label = k.firstChild;
       function setVal(nv) {
@@ -614,8 +676,8 @@
       input.addEventListener('keydown', function (e) { if (e.key === 'Enter') input.blur(); });
       var def = h('button', { type: 'button', class: 'tag-btn', 'aria-pressed': String(i === p.dpi_default), text: t('dpi.default') });
       def.addEventListener('click', function (e) { e.stopPropagation(); p.dpi_default = i; changed(); render(); });
-      var sh = h('button', { type: 'button', class: 'tag-btn', 'aria-pressed': String(i === p.dpi_shift), text: '◆ ' + t('dpi.shift') });
-      sh.addEventListener('click', function (e) { e.stopPropagation(); p.dpi_shift = i; changed(); render(); });
+      var sh = caps().vendor === 'razer' ? null : h('button', { type: 'button', class: 'tag-btn', 'aria-pressed': String(i === p.dpi_shift), text: '◆ ' + t('dpi.shift') });
+      if (sh) sh.addEventListener('click', function (e) { e.stopPropagation(); p.dpi_shift = i; changed(); render(); });
       var rm = p.dpi.length > 1 ? h('button', { type: 'button', class: 'btn btn-ghost icon-btn stage-remove', 'aria-label': t('dpi.remove', { n: i + 1 }) }, icon('x')) : null;
       if (rm) rm.addEventListener('click', function (e) {
         e.stopPropagation();
@@ -636,11 +698,11 @@
       });
       stages.appendChild(st);
     });
-    if (p.dpi.length < 5) {
+    if (p.dpi.length < caps().stages) {
       var add = h('button', { type: 'button', class: 'stage-add' }, icon('plus'), h('span', { text: t('dpi.add') }));
       add.addEventListener('click', function () {
         var max = Math.max.apply(null, p.dpi);
-        var nv = snapDpi(max >= 12800 ? max / 2 : max * 1.5);
+        var nv = snapDpi(max >= dpiMax() / 2 ? max / 2 : max * 1.5);
         while (p.dpi.indexOf(nv) >= 0) nv = snapDpi(nv + 100);
         p.dpi.push(nv);
         sortIfNeeded(p, true);
@@ -651,15 +713,29 @@
     card.appendChild(stages);
     card.appendChild(h('div', { class: 'legend' },
       h('span', {}, h('i', { class: 'l-default' }), t('dpi.legend.default')),
-      h('span', {}, h('i', { class: 'l-shift', text: '◆' }), t('dpi.legend.shift'))));
+      caps().vendor === 'razer' ? null : h('span', {}, h('i', { class: 'l-shift', text: '◆' }), t('dpi.legend.shift'))));
     f.appendChild(card);
 
-    var rate = h('section', { class: 'card' },
+    var rateSeg = segmented(caps().rates.map(function (r) { return { value: r, label: r >= 1000 ? I18n.number(r / 1000) + ' kHz' : r + ' Hz' }; }), p.rate, function (v) { p.rate = v; changed(); }, t('rate.title'));
+    // Many rates (HyperPolling) get their own line instead of wrapping beside the text.
+    var wide = caps().rates.length > 4;
+    var rate = h('section', { class: 'card' + (wide ? ' controls' : '') },
       h('div', { class: 'card-head' },
         h('div', {}, h('h2', { class: 'card-title', text: t('rate.title') }), h('p', { class: 'card-hint', text: t('rate.hint') })),
-        segmented([125, 250, 500, 1000].map(function (r) { return { value: r, label: r + ' Hz' }; }), p.rate, function (v) { p.rate = v; changed(); }, t('rate.title'))));
+        wide ? null : rateSeg),
+      wide ? rateSeg : null);
     rate.querySelector('.card-head').style.marginBottom = '0';
     f.appendChild(rate);
+
+    // Razer: the sleep timer. (Logitech's power-save time sits on the lighting page.)
+    if (caps().vendor === 'razer') {
+      var c = caps();
+      var power = h('section', { class: 'card controls' },
+        h('div', {}, h('h2', { class: 'card-title', text: t('power.title') }), h('p', { class: 'card-hint', text: t('power.hint') })),
+        slider(t('power.sleep'), c.sleep_min, c.sleep_max, 30, Math.max(c.sleep_min, Math.min(c.sleep_max, p.sleep_s)), fmtDuration,
+          function (v, live) { p.sleep_s = v; if (!live) changed(); }));
+      f.appendChild(power);
+    }
     return f;
   }
 
@@ -1071,7 +1147,23 @@
         function (v, live) { L.brightness = v; a.setLight(L); if (!live) changed(); }));
     }
     grid.appendChild(ctl);
-    return grid;
+
+    // Power-save lighting: kept apart from the active effect, so the LEDs can go dark at rest.
+    var c = caps();
+    var idle = h('section', { class: 'card controls idle-card' });
+    idle.appendChild(h('div', { class: 'card-head', style: 'margin-bottom: 0' },
+      h('div', {}, h('h2', { class: 'card-title', text: t('light.idle.title') }), h('p', { class: 'card-hint', text: t('light.idle.hint') })),
+      segmented(['off', 'factory', 'same'].map(function (v) { return { value: v, label: t('light.idle.' + v) }; }), p.idle_light,
+        function (v) { p.idle_light = v; changed(); render(); }, t('light.idle.title'))));
+    if (p.idle_light === 'custom') idle.appendChild(h('p', { class: 'card-hint', text: t('light.idle.custom') }));
+    if (p.idle_light !== 'same') {
+      idle.appendChild(slider(t('light.idle.after'), c.sleep_min, c.sleep_max, 10, Math.max(c.sleep_min, Math.min(c.sleep_max, p.sleep_s)), fmtDuration,
+        function (v, live) { p.sleep_s = v; if (!live) changed(); }));
+    }
+    var f = document.createDocumentFragment();
+    f.appendChild(grid);
+    f.appendChild(idle);
+    return f;
   }
 
   function slider(label, min, max, step, value, fmt, onChange) {
@@ -1261,6 +1353,41 @@
     return lm.call('set_config', S.cfg).then(function (c) { S.cfg = c; }).catch(function (e) { toast(errorText(e), true); });
   }
 
+  // Two small previews of the tray icon; both show the level without digits.
+  function trayIconPicker(c) {
+    var level = S.status && S.status.battery != null ? S.status.battery : 70;
+    var NS = 'http://www.w3.org/2000/svg';
+    function el(tag, attrs) { var n = document.createElementNS(NS, tag); Object.keys(attrs).forEach(function (k) { n.setAttribute(k, attrs[k]); }); return n; }
+    function preview(kind) {
+      var s = el('svg', { viewBox: '0 0 24 24', class: 'tray-preview', 'aria-hidden': 'true' });
+      if (kind === 'battery') {
+        s.appendChild(el('rect', { x: '2', y: '7', width: '18', height: '10', rx: '2.5', class: 'tp-line' }));
+        s.appendChild(el('rect', { x: '20.5', y: '10', width: '2', height: '4', rx: '1', class: 'tp-fill' }));
+        s.appendChild(el('rect', { x: '4', y: '9', width: String(Math.max(1.2, 14 * level / 100)), height: '6', rx: '1', class: 'tp-fill' }));
+      } else {
+        s.appendChild(el('rect', { x: '6.5', y: '2', width: '11', height: '20', rx: '5.5', class: 'tp-line' }));
+        s.appendChild(el('path', { d: 'M12 2.5v5', class: 'tp-line' }));
+        var hgt = 14 * level / 100;
+        s.appendChild(el('rect', { x: '8.5', y: String(20 - hgt), width: '7', height: String(hgt), rx: '2', class: 'tp-fill' }));
+      }
+      return s;
+    }
+    var wrap = h('div', { class: 'tray-pick', role: 'radiogroup', 'aria-label': t('settings.trayicon') });
+    ['battery', 'mouse'].forEach(function (kind) {
+      var b = h('button', { type: 'button', class: 'tray-opt', role: 'radio', 'aria-checked': String(c.tray_icon === kind), disabled: !c.tray },
+        preview(kind), h('span', { text: t('trayicon.' + kind) }));
+      b.addEventListener('click', function () {
+        if (c.tray_icon === kind) return;
+        c.tray_icon = kind;
+        wrap.querySelectorAll('.tray-opt').forEach(function (x) { x.setAttribute('aria-checked', String(x === b)); });
+        Motion.press(b);
+        saveConfig();
+      });
+      wrap.appendChild(b);
+    });
+    return wrap;
+  }
+
   function pageSettings() {
     var c = S.cfg;
     var f = document.createDocumentFragment();
@@ -1283,7 +1410,8 @@
     bg.appendChild(h('div', { class: 'rows' },
       row(t('settings.tray'), t('settings.tray.hint'), toggle(c.tray, function (v) { c.tray = v; if (!v) c.autostart = false; saveConfig().then(render); }, t('settings.tray'))),
       row(t('settings.autostart'), t('settings.autostart.hint'), toggle(c.autostart && c.tray, function (v) { c.autostart = v; saveConfig(); }, t('settings.autostart'), !c.tray)),
-      row(t('settings.battery'), t('settings.battery.hint'), toggle(c.battery_warn, function (v) { c.battery_warn = v; saveConfig(); }, t('settings.battery'), !c.tray))));
+      row(t('settings.battery'), t('settings.battery.hint'), toggle(c.battery_warn, function (v) { c.battery_warn = v; saveConfig(); }, t('settings.battery'), !c.tray)),
+      row(t('settings.trayicon'), t('settings.trayicon.hint'), trayIconPicker(c))));
     f.appendChild(bg);
 
     var ghub = h('button', { type: 'button', class: 'btn' }, icon('ext'), t('ghub.open'));
@@ -1296,6 +1424,7 @@
       h('div', { class: 'card-head' }, h('div', {}, h('h2', { class: 'card-title', text: t('about.title') }))),
       h('div', { class: 'about' },
         h('span', { text: t('about.version', { version: S.version }) }),
+        S.mode ? h('span', { text: t('about.mode.' + S.mode) }) : null,
         h('span', { text: t('about.license') }),
         h('span', {}, t('about.credits'), ' ', link('OpenMouse', 'https://github.com/OpenMouse-Project/openmouse'), ' · ', link('libratbag', 'https://github.com/libratbag/libratbag')),
         h('span', { text: t('about.trademark') }))));
@@ -1304,16 +1433,18 @@
 
   // ------------------------------------------------------------------ events from Rust
   lm.on('connection', function (ok) {
+    S.present = ok;
     if (ok) { S.unsupported = null; loadAll(); }
     else { S.connected = false; render(); }
   });
-  lm.on('unsupported', function (detail) { S.unsupported = detail; render(); });
+  lm.on('unsupported', function (detail) { S.unsupported = detail || null; render(); });
   lm.on('link', function (awake) {
     S.link = awake; updateDeviceCard();
     if (awake) lm.call('status').then(function (st) { S.status = st; updateDeviceCard(); }).catch(function () {});
   });
   lm.on('battery', function (b) { if (S.status) { S.status.battery = b.level; S.status.charging = b.charging; updateDeviceCard(); } });
   lm.on('profile', function (sector) {
+    if (!S.profiles.some(function (p) { return p.sector === sector; })) return;
     var followed = S.editing === activeSector();
     S.profiles.forEach(function (p) { p.active = p.sector === sector; });
     if (followed) S.editing = sector;
@@ -1322,7 +1453,7 @@
 
   // ------------------------------------------------------------------ start
   lm.call('init').then(function (init) {
-    S.cfg = init.config; S.version = init.version;
+    S.cfg = init.config; S.version = init.version; S.mode = init.mode || '';
     try { localStorage.setItem('lang', S.cfg.lang || 'system'); } catch (e) {}
     I18n.init({ language: S.cfg.lang || 'system' });
     I18n.onChange(function () {
@@ -1352,19 +1483,29 @@
     var factory = function (sector, name, active, enabled) {
       return { sector: sector, enabled: enabled, active: active, name: name, rate: 1000, dpi: [800, 1200, 1600, 2400, 3200], dpi_default: 2, dpi_shift: 0,
         buttons: JSON.parse(JSON.stringify(FACTORY.buttons)), gshift: JSON.parse(JSON.stringify(FACTORY.gshift)),
-        lighting: { effect: 'factory', color: '#38cdd8', speed: 4000, brightness: 100 }, sleep_s: 60 };
+        lighting: { effect: 'factory', color: '#38cdd8', speed: 4000, brightness: 100 }, idle_light: 'off', sleep_s: 60 };
     };
     var profiles = null;
+    var razer = /razer/.test(location.search);
     function ensure() {
       if (profiles) return;
+      if (razer) {
+        profiles = [{ sector: 1, enabled: true, active: true, name: '', rate: 1000, dpi: [400, 800, 1600, 3200, 6400], dpi_default: 1, dpi_shift: 0,
+          buttons: [], gshift: [], lighting: { effect: 'off', color: '#38cdd8', speed: 4000, brightness: 100 }, idle_light: 'off', sleep_s: 300 }];
+        return;
+      }
       profiles = [factory(1, '', true, true), factory(2, 'Valorant', false, true), factory(3, '', false, false), factory(4, '', false, false), factory(5, '', false, false)];
       profiles[0].buttons[9] = { kind: 'key', mods: 0, key: 0x6f };
       profiles[0].buttons[10] = { kind: 'key', mods: 0, key: 0x6e };
     }
     var cfg = null;
     var handlers = {
-      init: function () { return { config: cfg || S.cfg, version: '1.0.0' }; },
-      status: function () { return { name: 'G502 X PLUS', wired: false, battery: 75, charging: false, firmware: 'MPM 27.00.0016', onboard: true, current: 1, dpi_now: 1600 }; },
+      init: function () { return { config: cfg || S.cfg, version: '1.1.0', mode: 'installed' }; },
+      status: function () {
+        if (razer) return { name: 'Razer Viper V3 Pro', wired: false, battery: 64, charging: false, firmware: 'v1.3', onboard: true, current: 1, dpi_now: 800,
+          caps: { vendor: 'razer', profiles: false, buttons: false, lighting: false, dpi_min: 100, dpi_max: 35000, dpi_step: 50, stages: 5, rates: [125, 250, 500, 1000, 2000, 4000, 8000], sleep_min: 60, sleep_max: 900 } };
+        return { name: 'G502 X PLUS', wired: false, battery: 75, charging: false, firmware: 'MPM 27.00.0016', onboard: true, current: 1, dpi_now: 1600, caps: DEFAULT_CAPS };
+      },
       profiles: function () { return JSON.parse(JSON.stringify(profiles)); },
       save_profile: function (a) { var i = profiles.findIndex(function (p) { return p.sector === a.profile.sector; }); profiles[i] = JSON.parse(JSON.stringify(a.profile)); return a.profile; },
       set_current: function (a) { profiles.forEach(function (p) { p.active = p.sector === a.sector; }); return a.sector; },

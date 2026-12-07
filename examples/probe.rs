@@ -1,4 +1,5 @@
 //! Read-only probe: lists HID++ features and dumps the onboard memory.
+#![allow(dead_code)]
 #[path = "../src/hidpp.rs"]
 mod hidpp;
 use hidpp::*;

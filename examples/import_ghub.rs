@@ -1,7 +1,10 @@
 //! One-off: writes the user's G HUB settings into onboard profile 1.
+#![allow(dead_code)]
 #[path = "../src/hidpp.rs"] mod hidpp;
 #[path = "../src/profile.rs"] mod profile;
 #[path = "../src/device.rs"] mod device;
+#[path = "../src/razer.rs"] mod razer;
+#[path = "../src/win.rs"] #[allow(dead_code)] mod win;
 use profile::{Binding, Lighting};
 fn main() {
     let mut m = device::Mouse::open(0x0c, None).expect("open");

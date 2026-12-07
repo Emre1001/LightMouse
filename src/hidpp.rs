@@ -22,6 +22,8 @@ const RECEIVERS: &[u16] = &[0xc539, 0xc53a, 0xc53f, 0xc545, 0xc547, 0xc54d];
 /// G502 X family mice when connected by cable.
 const WIRED: &[u16] = &[0xc095, 0xc098, 0xc099];
 
+/// Feature ids; some are only used by the probe example.
+#[allow(dead_code)]
 pub mod feature {
     pub const ROOT: u16 = 0x0000;
     pub const FIRMWARE: u16 = 0x0003;
@@ -73,6 +75,7 @@ pub struct Transport {
     #[allow(dead_code)]
     notify: Option<Sender<Vec<u8>>>,
     pub index: u8,
+    #[allow(dead_code)]
     pub product_id: u16,
     pub wired: bool,
     sw_id: u8,
@@ -80,13 +83,14 @@ pub struct Transport {
 }
 
 impl Transport {
-    /// Opens the first G502 X receiver or cable and finds the mouse's device index.
+    /// Opens the first G502 X receiver or cable that answers and finds the mouse's
+    /// device index. Every receiver is tried in turn, so a second LIGHTSPEED
+    /// receiver (for example a keyboard's) no longer hides the mouse.
     /// `sw_id` (1..15) tags our requests so two processes can share the device.
     pub fn open(sw_id: u8, notify: Option<Sender<Vec<u8>>>) -> Result<Self> {
         let api = HidApi::new()?;
-        let mut short_path = None;
-        let mut long_path = None;
-        let mut pid = 0u16;
+        // (group, pid, short path, long path); the cable comes first.
+        let mut groups: Vec<(String, u16, Option<std::ffi::CString>, Option<std::ffi::CString>)> = vec![];
         for info in api.device_list() {
             if info.vendor_id() != LOGITECH_VID || info.usage_page() != VENDOR_PAGE {
                 continue;
@@ -95,25 +99,44 @@ impl Transport {
             if !RECEIVERS.contains(&p) && !WIRED.contains(&p) {
                 continue;
             }
-            // Prefer the cable when both are present.
-            if pid != 0 && pid != p && !WIRED.contains(&p) {
-                continue;
-            }
-            if pid != p {
-                short_path = None;
-                long_path = None;
-            }
-            pid = p;
+            let key = collection_group(&info.path().to_string_lossy());
+            let i = match groups.iter().position(|g| g.0 == key) {
+                Some(i) => i,
+                None => {
+                    groups.push((key, p, None, None));
+                    groups.len() - 1
+                }
+            };
             match info.usage() {
-                0x0001 => short_path = Some(info.path().to_owned()),
-                0x0002 => long_path = Some(info.path().to_owned()),
+                0x0001 => groups[i].2 = Some(info.path().to_owned()),
+                0x0002 => groups[i].3 = Some(info.path().to_owned()),
                 _ => {}
             }
         }
-        let long_path = long_path.ok_or(Error::NotFound)?;
+        groups.sort_by_key(|g| !WIRED.contains(&g.1));
+        let mut last = Error::NotFound;
+        for (_, pid, short_path, long_path) in groups {
+            let Some(long_path) = long_path else { continue };
+            match Self::open_group(&api, pid, short_path, long_path, sw_id, notify.clone()) {
+                Ok(t) => return Ok(t),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    fn open_group(
+        api: &HidApi,
+        pid: u16,
+        short_path: Option<std::ffi::CString>,
+        long_path: std::ffi::CString,
+        sw_id: u8,
+        notify: Option<Sender<Vec<u8>>>,
+    ) -> Result<Self> {
         let long = api.open_path(&long_path)?;
         let (tx, rx) = mpsc::channel();
         // Reader threads own their own handles; Windows HID allows shared opens.
+        // They end once this transport (and with it the receiving end) is dropped.
         let reader = api.open_path(&long_path)?;
         spawn_reader(reader, tx.clone(), notify.clone());
         if let Some(p) = short_path {
@@ -248,13 +271,35 @@ impl Transport {
     }
 }
 
+/// Windows lists each HID collection of one interface as its own path
+/// (`...&mi_02&col01#8&1e3a&0&0000#{guid}`). This strips the collection parts,
+/// so the short and long collection of the same receiver share one key.
+fn collection_group(path: &str) -> String {
+    let p = path.to_ascii_lowercase();
+    let parts: Vec<&str> = p.split('#').collect();
+    if parts.len() < 3 {
+        return p;
+    }
+    let id = match parts[1].find("&col") {
+        Some(i) => format!("{}{}", &parts[1][..i], parts[1].get(i + 6..).unwrap_or("")),
+        None => parts[1].to_string(),
+    };
+    let inst = parts[2].rsplit_once('&').map(|(a, _)| a).unwrap_or(parts[2]);
+    format!("{id}#{inst}")
+}
+
+/// HID++ 2.0 event number of a notification (high nibble of byte 3).
+pub fn event_number(r: &[u8]) -> u8 {
+    r.get(3).map(|b| b >> 4).unwrap_or(0xff)
+}
+
 /// True for unsolicited reports: HID++ 2.0 events (software id 0) and
 /// HID++ 1.0 receiver notifications such as 0x41 device connection.
 pub fn is_notification(r: &[u8]) -> bool {
     if r.len() < 4 || r[2] == 0xff || r[2] == 0x8f {
         return false;
     }
-    (0x40..0x80).contains(&r[2]) && r[0] == SHORT_ID || r[3] & 0x0f == 0
+    (r[0] == SHORT_ID && (0x40..0x80).contains(&r[2])) || r[3] & 0x0f == 0
 }
 
 fn spawn_reader(dev: HidDevice, tx: Sender<Vec<u8>>, notify: Option<Sender<Vec<u8>>>) {
@@ -282,4 +327,29 @@ fn spawn_reader(dev: HidDevice, tx: Sender<Vec<u8>>, notify: Option<Sender<Vec<u
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collections_of_one_receiver_share_a_group() {
+        let a = r"\\?\hid#vid_046d&pid_c539&mi_02&col01#8&1e3a2b4c&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        let b = r"\\?\HID#VID_046D&PID_C539&MI_02&Col02#8&1e3a2b4c&0&0001#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        let other = r"\\?\hid#vid_046d&pid_c539&mi_02&col02#8&99999999&0&0001#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        assert_eq!(collection_group(a), collection_group(b));
+        assert_ne!(collection_group(a), collection_group(other));
+    }
+
+    #[test]
+    fn notifications() {
+        // Unified battery event from the device (software id 0).
+        assert!(is_notification(&[0x11, 0x01, 0x06, 0x00, 80, 0, 0]));
+        // Our own reply (software id 0x0b).
+        assert!(!is_notification(&[0x11, 0x01, 0x06, 0x1b, 80, 0, 0]));
+        // Receiver: device connection.
+        assert!(is_notification(&[0x10, 0x01, 0x41, 0x0c, 0x40, 0, 0]));
+        assert_eq!(event_number(&[0x11, 0x01, 0x0e, 0x10, 0, 0, 0]), 1);
+    }
 }

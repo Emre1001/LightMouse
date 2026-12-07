@@ -2,8 +2,8 @@
 //! The window exists only while it is open; closing it ends this process.
 
 use crate::config::{self, Config};
-use crate::device::Mouse;
-use crate::hidpp::{self, feature as f, Error};
+use crate::device::Device;
+use crate::hidpp::{self, event_number, feature as f, Error};
 use crate::profile::Profile;
 use crate::win;
 use serde_json::{json, Value};
@@ -120,7 +120,6 @@ pub fn run() {
         .build(&window)
         .expect("webview");
 
-    let started = Instant::now();
     event_loop.run(move |event, _, flow| {
         *flow = ControlFlow::Wait;
         match event {
@@ -131,7 +130,6 @@ pub fn run() {
             Event::UserEvent(UserEvent::Show) => {
                 window.set_visible(true);
                 window.set_focus();
-                let _ = started;
             }
             Event::UserEvent(UserEvent::Ipc(body)) => {
                 let Ok(msg) = serde_json::from_str::<Value>(&body) else { return };
@@ -146,7 +144,7 @@ pub fn run() {
                         let _ = proxy.send_event(UserEvent::Show);
                         reply(true, json!(null));
                     }
-                    "init" => reply(true, json!({ "config": cfg, "version": env!("CARGO_PKG_VERSION") })),
+                    "init" => reply(true, json!({ "config": cfg, "version": env!("CARGO_PKG_VERSION"), "mode": crate::setup::mode() })),
                     "chrome" => {
                         let dark = args["dark"].as_bool().unwrap_or(true);
                         let bg = u32::from_str_radix(args["bg"].as_str().unwrap_or("#0e1013").trim_start_matches('#'), 16).unwrap_or(0);
@@ -217,7 +215,7 @@ fn is_link_error(e: &Error) -> bool {
 /// Owns the mouse connection. Commands are processed one at a time, so HID++
 /// replies never interleave; notifications arrive on the same queue.
 fn worker(rx: Receiver<Work>, notify_tx: Sender<Work>, proxy: EventLoopProxy<UserEvent>) {
-    let mut mouse: Option<Mouse> = None;
+    let mut mouse: Option<Device> = None;
     let (raw_tx, raw_rx) = mpsc::channel::<Vec<u8>>();
     // Forward raw HID notifications into the work queue.
     std::thread::spawn(move || {
@@ -228,18 +226,22 @@ fn worker(rx: Receiver<Work>, notify_tx: Sender<Work>, proxy: EventLoopProxy<Use
         }
     });
     let mut connected_sent: Option<bool> = None;
+    let mut unsupported_sent: Option<String> = None;
     let mut next_try = Instant::now();
     loop {
         if mouse.is_none() && Instant::now() >= next_try {
-            match Mouse::open(SW_ID, Some(raw_tx.clone())) {
+            match Device::open(SW_ID, Some(raw_tx.clone())) {
                 Ok(mut m) => {
                     let _ = m.ensure_onboard();
                     mouse = Some(m);
                 }
                 Err(e) => {
                     next_try = Instant::now() + Duration::from_secs(3);
-                    if let Error::Protocol(p) = &e {
-                        event(&proxy, "unsupported", json!(p));
+                    let detail = if let Error::Protocol(p) = &e { Some(p.clone()) } else { None };
+                    // Sent only when it changes, not on every retry.
+                    if detail != unsupported_sent {
+                        event(&proxy, "unsupported", json!(detail));
+                        unsupported_sent = detail;
                     }
                 }
             }
@@ -257,7 +259,10 @@ fn worker(rx: Receiver<Work>, notify_tx: Sender<Work>, proxy: EventLoopProxy<Use
         };
         match msg {
             Work::Notify(r) => {
-                let Some(m) = mouse.as_mut() else { continue };
+                let Some(m) = mouse.as_mut().and_then(|d| d.logi()) else { continue };
+                if r.len() < 7 {
+                    continue;
+                }
                 // HID++ 1.0 0x41: device (dis)connected on the receiver.
                 if r[0] == 0x10 && r[2] == 0x41 {
                     let lost = r[4] & 0x40 != 0;
@@ -266,12 +271,13 @@ fn worker(rx: Receiver<Work>, notify_tx: Sender<Work>, proxy: EventLoopProxy<Use
                 }
                 let onboard = m.t.feature(f::ONBOARD_PROFILES).unwrap_or(0);
                 let battery = m.t.feature(f::UNIFIED_BATTERY).unwrap_or(0);
-                if r[2] == onboard && onboard != 0 {
+                // Event 0 of 0x8100 is "profile changed"; other events (DPI) must not be read as one.
+                if r[2] == onboard && onboard != 0 && event_number(&r) == 0 {
                     let current = u16::from_be_bytes([r[4], r[5]]);
                     event(&proxy, "profile", json!(current));
                     win::post_tray(win::WM_LM_PROFILE, current as usize);
-                } else if r[2] == battery && battery != 0 {
-                    event(&proxy, "battery", json!({ "level": r[4].min(100), "charging": matches!(r[6], 1 | 2 | 3) }));
+                } else if r[2] == battery && battery != 0 && event_number(&r) == 0 {
+                    event(&proxy, "battery", json!({ "level": r[4].min(100), "charging": matches!(r[6], 1..=3) }));
                 }
             }
             Work::Cmd { id, cmd, args } => {
@@ -297,22 +303,15 @@ fn worker(rx: Receiver<Work>, notify_tx: Sender<Work>, proxy: EventLoopProxy<Use
     }
 }
 
-fn run_cmd(m: &mut Mouse, cmd: &str, args: &Value) -> hidpp::Result<Value> {
+fn run_cmd(m: &mut Device, cmd: &str, args: &Value) -> hidpp::Result<Value> {
     let sector = |a: &Value| a["sector"].as_u64().unwrap_or(0) as u16;
     Ok(match cmd {
         "status" => json!(m.status()?),
         "profiles" => json!(m.profiles()?),
         "save_profile" => {
             let p: Profile = serde_json::from_value(args["profile"].clone()).map_err(|e| Error::Protocol(e.to_string()))?;
-            let s = p.sector;
-            m.write_profile(p)?;
-            // Reload so changes to the running profile apply at once.
-            if m.current_profile().ok() == Some(s) {
-                let _ = m.set_current(s);
-            }
-            // Return the stored state, including any macro sectors that were assigned.
-            let all = m.profiles()?;
-            json!(all.into_iter().find(|x| x.sector == s))
+            // Returns the stored state, including any macro sectors that were assigned.
+            json!(m.save_profile(p)?)
         }
         "set_current" => {
             let s = sector(args);
@@ -325,11 +324,7 @@ fn run_cmd(m: &mut Mouse, cmd: &str, args: &Value) -> hidpp::Result<Value> {
             json!(m.profiles()?)
         }
         "reset_profile" => {
-            let s = sector(args);
-            m.reset_profile(s)?;
-            if m.current_profile().ok() == Some(s) {
-                let _ = m.set_current(s);
-            }
+            m.reset_profile(sector(args))?;
             json!(m.profiles()?)
         }
         "preview_dpi" => {

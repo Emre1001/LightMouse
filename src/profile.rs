@@ -7,7 +7,8 @@
 //! 0x03 5 x u16le DPI          0x1c power-save s       0x1e power-off s
 //! 0x20 16 x 4 button records  0x60 16 x 4 G-Shift records
 //! 0xa0 name (UTF-16LE, 0x30)  0xd0 2 x 11 lighting (active)
-//! 0xe6 2 x 11 lighting (idle) 0xfd CRC-16/CCITT-FALSE, big-endian
+//! 0xe6 2 x 11 lighting (power save, after 0x1c seconds without use)
+//! 0xfd CRC-16/CCITT-FALSE, big-endian
 
 use serde::{Deserialize, Serialize};
 
@@ -22,7 +23,13 @@ const OFF_GSHIFT: usize = 0x60;
 const OFF_NAME: usize = 0xa0;
 const NAME_BYTES: usize = 0x30;
 pub const NAME_MAX: usize = NAME_BYTES / 2 - 1;
-const OFF_LIGHT: [usize; 4] = [0xd0, 0xdb, 0xe6, 0xf1];
+const OFF_LIGHT: [usize; 2] = [0xd0, 0xdb];
+const OFF_IDLE_LIGHT: [usize; 2] = [0xe6, 0xf1];
+const OFF_POWERSAVE: usize = 0x1c;
+const OFF_POWEROFF: usize = 0x1e;
+pub const POWERSAVE_MIN: u16 = 10;
+/// The factory power-off time is 300 s; power save has to start before that.
+pub const POWERSAVE_MAX: u16 = 300;
 pub const DPI_MIN: u16 = 100;
 pub const DPI_MAX: u16 = 25600;
 pub const DPI_STEP: u16 = 50;
@@ -120,6 +127,8 @@ pub struct Lighting {
 }
 
 const FACTORY_LIGHT: [u8; 11] = [0x0f, 0, 0, 0, 0, 0, 0, 0, 0x64, 0, 0];
+/// Factory power-save record of the G502 X PLUS (its own dimmed idle animation).
+const FACTORY_IDLE_LIGHT: [u8; 11] = [0x10, 0, 0, 0, 0, 0, 0, 0, 0x64, 0, 0];
 
 impl Lighting {
     fn decode(r: &[u8]) -> Lighting {
@@ -127,7 +136,21 @@ impl Lighting {
         let pct = |v: u8| if v == 0 || v > 100 { 100 } else { v };
         match r[0] {
             0x00 => Lighting { effect: "off".into(), color: "#00d1e0".into(), speed: 4000, brightness: 100 },
-            0x01 => Lighting { effect: "static".into(), color: color(1), speed: 4000, brightness: 100 },
+            0x01 => {
+                // Brightness is baked into the stored colour; split it out again so the
+                // slider shows what was set instead of jumping back to 100 %.
+                let max = r[1].max(r[2]).max(r[3]);
+                if max == 0 {
+                    return Lighting { effect: "static".into(), color: "#000000".into(), speed: 4000, brightness: 100 };
+                }
+                let up = |v: u8| ((v as u32 * 255 + max as u32 / 2) / max as u32).min(255) as u8;
+                Lighting {
+                    effect: "static".into(),
+                    color: format!("#{:02x}{:02x}{:02x}", up(r[1]), up(r[2]), up(r[3])),
+                    speed: 4000,
+                    brightness: ((max as u32 * 100 + 127) / 255).max(1) as u8,
+                }
+            }
             0x0a => Lighting {
                 effect: "breathe".into(),
                 color: color(1),
@@ -156,7 +179,7 @@ impl Lighting {
                 // Brightness scales the colour itself; the record has no level byte.
                 r[0] = 0x01;
                 for i in 0..3 {
-                    r[1 + i] = ((rgb[i] as u16 * pct as u16) / 100) as u8;
+                    r[1 + i] = ((rgb[i] as u32 * pct as u32 + 50) / 100) as u8;
                 }
             }
             "breathe" => {
@@ -197,7 +220,29 @@ pub struct Profile {
     pub buttons: Vec<Binding>,
     pub gshift: Vec<Binding>,
     pub lighting: Lighting,
+    /// Lighting while the mouse rests: off | factory | same | custom.
+    #[serde(default = "default_idle")]
+    pub idle_light: String,
+    /// Seconds without use before the power-save lighting starts.
     pub sleep_s: u16,
+}
+
+fn default_idle() -> String {
+    "same".into()
+}
+
+fn decode_idle(bytes: &[u8]) -> String {
+    let rec = &bytes[OFF_IDLE_LIGHT[0]..OFF_IDLE_LIGHT[0] + 11];
+    let active = &bytes[OFF_LIGHT[0]..OFF_LIGHT[0] + 11];
+    if rec[0] == 0x00 || rec[0] == 0xff {
+        "off".into()
+    } else if rec == FACTORY_IDLE_LIGHT {
+        "factory".into()
+    } else if rec == active {
+        "same".into()
+    } else {
+        "custom".into()
+    }
 }
 
 fn u16le(b: &[u8], o: usize) -> u16 {
@@ -214,7 +259,7 @@ pub fn decode(bytes: &[u8], sector: u16, enabled: bool, active: bool) -> Profile
     let clamp_idx = |v: u8| if (v as usize) < dpi.len() { v } else { 0 };
     let name = decode_name(&bytes[OFF_NAME..OFF_NAME + NAME_BYTES]);
     let table = |off: usize| (0..BUTTONS).map(|i| Binding::decode(&bytes[off + i * 4..off + i * 4 + 4])).collect();
-    let sleep = u16le(bytes, 0x1c);
+    let sleep = u16le(bytes, OFF_POWERSAVE);
     Profile {
         sector,
         enabled,
@@ -227,7 +272,8 @@ pub fn decode(bytes: &[u8], sector: u16, enabled: bool, active: bool) -> Profile
         buttons: table(OFF_BUTTONS),
         gshift: table(OFF_GSHIFT),
         lighting: Lighting::decode(&bytes[OFF_LIGHT[0]..OFF_LIGHT[0] + 11]),
-        sleep_s: if sleep == 0xffff { 60 } else { sleep },
+        idle_light: decode_idle(bytes),
+        sleep_s: if sleep == 0xffff || sleep == 0 { 60 } else { sleep },
     }
 }
 
@@ -289,6 +335,8 @@ pub fn encode(base: &[u8], p: &Profile) -> Result<Vec<u8>, String> {
         }
     }
     // Lighting: only rewritten when it changed, so undecoded effects survive.
+    // The active records and the power-save records are separate: earlier versions
+    // copied the active effect into both, which kept the LEDs on while the mouse rested.
     let current = Lighting::decode(&base[OFF_LIGHT[0]..OFF_LIGHT[0] + 11]);
     if current != p.lighting {
         if let Some(rec) = p.lighting.encode() {
@@ -297,8 +345,30 @@ pub fn encode(base: &[u8], p: &Profile) -> Result<Vec<u8>, String> {
             }
         }
     }
-    let sleep = p.sleep_s.clamp(10, 3600);
-    out[0x1c..0x1e].copy_from_slice(&sleep.to_le_bytes());
+    let idle: Option<[u8; 11]> = match p.idle_light.as_str() {
+        "off" => Some([0; 11]),
+        "factory" => Some(FACTORY_IDLE_LIGHT),
+        "same" => {
+            let mut rec = [0u8; 11];
+            rec.copy_from_slice(&out[OFF_LIGHT[0]..OFF_LIGHT[0] + 11]);
+            Some(rec)
+        }
+        _ => None,
+    };
+    if let Some(rec) = idle {
+        if p.idle_light != decode_idle(base) || p.idle_light == "same" {
+            for off in OFF_IDLE_LIGHT {
+                out[off..off + 11].copy_from_slice(&rec);
+            }
+        }
+    }
+    // Power save has to start before the mouse switches itself off.
+    let poweroff = u16le(base, OFF_POWEROFF);
+    let max = if poweroff != 0 && poweroff != 0xffff { poweroff.clamp(POWERSAVE_MIN, POWERSAVE_MAX) } else { POWERSAVE_MAX };
+    if u16le(base, OFF_POWERSAVE) != p.sleep_s {
+        let sleep = p.sleep_s.clamp(POWERSAVE_MIN, max);
+        out[OFF_POWERSAVE..OFF_POWERSAVE + 2].copy_from_slice(&sleep.to_le_bytes());
+    }
     apply_crc(&mut out);
     Ok(out)
 }
@@ -394,7 +464,52 @@ mod tests {
         assert_eq!(p.gshift[2], Binding::Key { mods: 1, key: 0x17 });
         assert_eq!(p.gshift[11], Binding::Consumer { usage: 0xea });
         assert_eq!(p.lighting.effect, "factory");
+        assert_eq!(p.idle_light, "factory");
+        assert_eq!(p.sleep_s, 60);
         assert_eq!(p.name, "");
+    }
+
+    #[test]
+    fn idle_lighting_is_separate_from_active() {
+        let b = factory();
+        let mut p = decode(&b, 2, true, false);
+        p.lighting = Lighting { effect: "static".into(), color: "#ff0000".into(), speed: 4000, brightness: 100 };
+        // Changing the active effect must not touch the power-save records.
+        let out = encode(&b, &p).unwrap();
+        assert_eq!(&out[0xe6..0xfc], &b[0xe6..0xfc]);
+        assert_eq!(decode(&out, 2, true, false).idle_light, "factory");
+        // LEDs off while resting.
+        p.idle_light = "off".into();
+        p.sleep_s = 30;
+        let out = encode(&b, &p).unwrap();
+        assert!(crc_ok(&out));
+        assert!(out[0xe6..0xfc].iter().all(|&x| x == 0));
+        let q = decode(&out, 2, true, false);
+        assert_eq!(q.idle_light, "off");
+        assert_eq!(q.sleep_s, 30);
+        assert_eq!(q.lighting.effect, "static");
+        // A profile written by 1.0 (active effect copied into the idle slots) reads as "same".
+        let mut old = b.clone();
+        let rec: Vec<u8> = old[0xd0..0xdb].to_vec();
+        old[0xe6..0xf1].copy_from_slice(&rec);
+        old[0xf1..0xfc].copy_from_slice(&rec);
+        apply_crc(&mut old);
+        assert_eq!(decode(&old, 2, true, false).idle_light, "same");
+    }
+
+    #[test]
+    fn static_brightness_survives_a_reload() {
+        let b = factory();
+        let mut p = decode(&b, 2, true, false);
+        p.lighting = Lighting { effect: "static".into(), color: "#00c8ff".into(), speed: 4000, brightness: 40 };
+        let out = encode(&b, &p).unwrap();
+        let q = decode(&out, 2, true, false);
+        assert_eq!(q.lighting.brightness, 40);
+        // Re-encoding the decoded state gives the same bytes.
+        assert_eq!(q.lighting.color, "#00c8ff");
+        assert_eq!(encode(&out, &q).unwrap(), out);
+        let again = Lighting { effect: "static".into(), color: q.lighting.color.clone(), speed: 4000, brightness: 40 }.encode().unwrap();
+        assert_eq!(&again[..4], &out[0xd0..0xd4]);
     }
 
     #[test]

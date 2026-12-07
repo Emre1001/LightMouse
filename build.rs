@@ -7,7 +7,8 @@ fn main() {
     res.set_icon_with_id("assets/icon.ico", "1");
     res.set_manifest_file("assets/app.manifest");
     res.set("ProductName", "LightMouse");
-    res.set("FileDescription", "LightMouse – G502 X PLUS");
+    res.set("FileDescription", "LightMouse");
+    res.set("ProductVersion", env!("CARGO_PKG_VERSION"));
     res.set("LegalCopyright", "AGPL-3.0-or-later");
     res.compile().expect("resource");
 }

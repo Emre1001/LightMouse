@@ -2,3 +2,4 @@ target/
 *.tmp
 backups/
 .claude/
+dist/
