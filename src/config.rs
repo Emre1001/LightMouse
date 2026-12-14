@@ -25,6 +25,8 @@ pub struct Config {
     pub welcomed: bool,
     /// Tray icon shape: "battery" or "mouse". Both show the level without digits.
     pub tray_icon: String,
+    /// Second tray icon with the battery of a supported 2.4 GHz headset.
+    pub headset: bool,
 }
 
 impl Default for Config {
@@ -40,6 +42,7 @@ impl Default for Config {
             fallback_profile: 1,
             welcomed: false,
             tray_icon: "battery".into(),
+            headset: true,
         }
     }
 }

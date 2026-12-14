@@ -1,10 +1,13 @@
 //! The background tray process: battery in the icon, profile menu and
 //! automatic profile switching per program. Pure Win32, no WebView, so it
 //! stays at a few MB. Everything is event driven: a foreground-window hook,
-//! HID++ notifications and a 5-minute battery timer. No polling loops.
+//! HID++ notifications and a 5-minute battery timer. A supported 2.4 GHz
+//! headset gets a second icon; its dongle sends no events, so it is read
+//! once a minute (one GET_REPORT, no I/O when no dongle is plugged in).
 
 use crate::config::{self, Config};
 use crate::device::Device;
+use crate::headset::{self, Headset};
 use crate::hidpp::{event_number, feature as f, Error};
 use crate::win::{self, wide};
 use std::ptr::{null, null_mut};
@@ -21,6 +24,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 const SW_ID: u8 = 0x0d;
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_STATE: u32 = WM_APP + 10;
+const WM_HEADSET: u32 = WM_APP + 11;
+const HEADSET_ID: u32 = 2;
 const ID_OPEN: usize = 1;
 const ID_QUIT: usize = 2;
 const ID_PROFILE: usize = 100;
@@ -54,6 +59,10 @@ struct Ctx {
     rule_active: bool,
     warned: u8,
     icon: HICON,
+    headset: Arc<Mutex<Option<Headset>>>,
+    hs_shown: bool,
+    hs_warned: u8,
+    hs_icon: HICON,
 }
 
 // Only touched from the UI thread; the handles inside are plain Win32 values.
@@ -96,8 +105,25 @@ pub fn run() {
             let h = hwnd as usize;
             std::thread::spawn(move || device_thread(rx, notify_tx, state, h));
         }
+        let hs = Arc::new(Mutex::new(None));
+        {
+            let hs = hs.clone();
+            let h = hwnd as usize;
+            std::thread::spawn(move || headset_thread(hs, h));
+        }
         CTX.get_or_init(|| Mutex::new(None));
-        *CTX.get().unwrap().lock().unwrap() = Some(Ctx { state, tx, cfg: config::load(), rule_active: false, warned: 0, icon: null_mut() });
+        *CTX.get().unwrap().lock().unwrap() = Some(Ctx {
+            state,
+            tx,
+            cfg: config::load(),
+            rule_active: false,
+            warned: 0,
+            icon: null_mut(),
+            headset: hs,
+            hs_shown: false,
+            hs_warned: 0,
+            hs_icon: null_mut(),
+        });
 
         add_icon(hwnd);
         SetTimer(hwnd, TIMER_BATTERY, 5 * 60 * 1000, None);
@@ -112,6 +138,23 @@ pub fn run() {
             DispatchMessageW(&msg);
         }
         remove_icon(hwnd);
+    }
+}
+
+/// Reads the headset once a minute and tells the window when anything changed.
+fn headset_thread(hs: Arc<Mutex<Option<Headset>>>, hwnd: usize) {
+    loop {
+        let now = headset::read();
+        let changed = {
+            let mut cur = hs.lock().unwrap();
+            let changed = *cur != now;
+            *cur = now;
+            changed
+        };
+        if changed {
+            unsafe { PostMessageW(hwnd as HWND, WM_HEADSET, 0, 0) };
+        }
+        std::thread::sleep(Duration::from_secs(60));
     }
 }
 
@@ -262,6 +305,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             update_icon(hwnd);
             0
         }
+        WM_HEADSET => {
+            update_headset_icon(hwnd);
+            0
+        }
         WM_TIMER => {
             with_ctx(|c| c.tx.send(Cmd::Refresh));
             0
@@ -269,6 +316,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         m if m == win::WM_LM_RELOAD => {
             with_ctx(|c| c.cfg = config::load());
             update_icon(hwnd);
+            update_headset_icon(hwnd);
             0
         }
         m if m == win::WM_LM_PROFILE => {
@@ -281,6 +329,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_SETTINGCHANGE => {
             // Taskbar theme may have changed.
             update_icon(hwnd);
+            update_headset_icon(hwnd);
             0
         }
         WM_COMMAND => {
@@ -303,11 +352,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_DESTROY => {
             remove_icon(hwnd);
+            remove_headset_icon(hwnd);
             PostQuitMessage(0);
             0
         }
         m if m != 0 && m == TASKBAR_CREATED.load(std::sync::atomic::Ordering::Relaxed) => {
             add_icon(hwnd);
+            with_ctx(|c| c.hs_shown = false);
+            update_headset_icon(hwnd);
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -331,6 +383,8 @@ struct Strings {
     charging: &'static str,
     low_title: &'static str,
     low_body: &'static str,
+    hs_off: &'static str,
+    hs_low_body: &'static str,
 }
 
 fn strings(lang: &str) -> Strings {
@@ -345,6 +399,8 @@ fn strings(lang: &str) -> Strings {
             charging: "lädt",
             low_title: "Akku fast leer",
             low_body: "Deine {name} hat noch {} %. Zeit zum Laden.",
+            hs_off: "aus oder lädt",
+            hs_low_body: "Dein {name} hat noch {} %. Zeit zum Laden.",
         },
         "tr" => Strings {
             open: "LightMouse'u aç",
@@ -355,6 +411,8 @@ fn strings(lang: &str) -> Strings {
             charging: "şarj oluyor",
             low_title: "Pil azaldı",
             low_body: "{name} faresinde %{} pil kaldı. Şarj etme zamanı.",
+            hs_off: "kapalı veya şarjda",
+            hs_low_body: "{name} kulaklığında %{} pil kaldı. Şarj etme zamanı.",
         },
         _ => Strings {
             open: "Open LightMouse",
@@ -365,6 +423,8 @@ fn strings(lang: &str) -> Strings {
             charging: "charging",
             low_title: "Battery low",
             low_body: "Your {name} is at {} %. Time to charge.",
+            hs_off: "off or charging",
+            hs_low_body: "Your {name} is at {} %. Time to charge.",
         },
     }
 }
@@ -381,6 +441,14 @@ fn tooltip(s: &State, t: &Strings) -> String {
         Some(b) => format!("{name} · {b} %"),
         None if !s.awake => format!("{name} · {}", t.asleep),
         None => name,
+    }
+}
+
+fn headset_tooltip(h: &Headset, t: &Strings) -> String {
+    match h.battery {
+        Some(b) if h.connected => format!("{} · {b} %", h.name),
+        _ if h.connected => h.name.clone(),
+        _ => format!("{} · {}", h.name, t.hs_off),
     }
 }
 
@@ -456,12 +524,74 @@ unsafe fn update_icon(hwnd: HWND) {
     });
 }
 
+unsafe fn remove_headset_icon(hwnd: HWND) {
+    let mut n = nid(hwnd);
+    n.uID = HEADSET_ID;
+    Shell_NotifyIconW(NIM_DELETE, &n);
+}
+
+/// Shows, updates or removes the headset icon; warns once at 15 % and at 5 %.
+unsafe fn update_headset_icon(hwnd: HWND) {
+    let Some((h, enabled, shown, lang, warn, warned)) = with_ctx(|c| {
+        (c.headset.lock().unwrap().clone(), c.cfg.headset, c.hs_shown, c.cfg.lang.clone(), c.cfg.battery_warn, c.hs_warned)
+    }) else {
+        return;
+    };
+    let Some(h) = h.filter(|_| enabled) else {
+        if shown {
+            remove_headset_icon(hwnd);
+            with_ctx(|c| c.hs_shown = false);
+        }
+        return;
+    };
+    let t = strings(&lang);
+    let mut n = nid(hwnd);
+    n.uID = HEADSET_ID;
+    n.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+    n.uCallbackMessage = WM_TRAY;
+    let level = if h.connected { h.battery } else { None };
+    let size = GetSystemMetrics(SM_CXSMICON).max(16) as usize;
+    let px = if battery_style() { battery_pixels(size, level, false, h.connected, Glyph::Headset) } else { headset_pixels(size, level, h.connected) };
+    n.hIcon = pixels_to_icon(size, &px);
+    copy_wide(&mut n.szTip, &headset_tooltip(&h, &t));
+    let mut new_warned = warned;
+    if let (Some(b), true) = (h.battery, h.connected) {
+        let lvl = if b <= 5 { 2 } else if b <= 15 { 1 } else { 0 };
+        if lvl > warned && warn {
+            n.uFlags |= NIF_INFO;
+            n.dwInfoFlags = NIIF_WARNING;
+            copy_wide(&mut n.szInfoTitle, t.low_title);
+            copy_wide(&mut n.szInfo, &t.hs_low_body.replace("{name}", &h.name).replace("{}", &b.to_string()));
+        }
+        new_warned = lvl;
+    }
+    if shown {
+        Shell_NotifyIconW(NIM_MODIFY, &n);
+    } else {
+        Shell_NotifyIconW(NIM_ADD, &n);
+        n.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+        Shell_NotifyIconW(NIM_SETVERSION, &n);
+    }
+    with_ctx(|c| {
+        if !c.hs_icon.is_null() {
+            DestroyIcon(c.hs_icon);
+        }
+        c.hs_icon = n.hIcon;
+        c.hs_shown = true;
+        c.hs_warned = new_warned;
+    });
+}
+
 unsafe fn show_menu(hwnd: HWND) {
-    let Some((s, lang)) = with_ctx(|c| (c.state.lock().unwrap().clone(), c.cfg.lang.clone())) else { return };
+    let Some((s, lang, hs)) = with_ctx(|c| (c.state.lock().unwrap().clone(), c.cfg.lang.clone(), c.headset.lock().unwrap().clone())) else { return };
     let t = strings(&lang);
     let menu = CreatePopupMenu();
     let header = wide(&tooltip(&s, &t));
     AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, header.as_ptr());
+    if let Some(h) = &hs {
+        let line = wide(&headset_tooltip(h, &t));
+        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, line.as_ptr());
+    }
     if s.connected && !s.profiles.is_empty() {
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         for (i, (sector, name)) in s.profiles.iter().enumerate() {
@@ -500,16 +630,16 @@ fn rrect(fx: f32, fy: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
 /// level. No digits. Anti-aliased with signed distance fields, crisp at every DPI.
 unsafe fn make_icon(level: Option<u8>, charging: bool, connected: bool, battery: bool) -> HICON {
     let size = GetSystemMetrics(SM_CXSMICON).max(16) as usize;
-    let px = if battery { battery_pixels(size, level, charging, connected) } else { mouse_pixels(size, level, charging, connected) };
+    let px = if battery { battery_pixels(size, level, charging, connected, Glyph::Mouse) } else { mouse_pixels(size, level, charging, connected) };
     pixels_to_icon(size, &px)
 }
 
 fn colors(level: Option<u8>, charging: bool) -> ([f32; 3], [f32; 3]) {
     let light = win::taskbar_light();
     let ink: [f32; 3] = if light { [24.0, 26.0, 30.0] } else { [240.0, 242.0, 245.0] };
+    // Single colour like Windows' own icons; red only when the battery is low.
     let fill: [f32; 3] = match level {
-        _ if charging => [47.0, 212.0, 224.0],
-        Some(b) if b <= 15 => [255.0, 96.0, 96.0],
+        Some(b) if b <= 15 && !charging => [232.0, 72.0, 72.0],
         _ => ink,
     };
     (ink, fill)
@@ -522,35 +652,116 @@ fn pixel(c: [f32; 3], a: f32) -> u32 {
     (pa << 24) | (ch(c[0]) << 16) | (ch(c[1]) << 8) | ch(c[2])
 }
 
-/// A horizontal battery with a cap on the right; the cell fills from the left.
-fn battery_pixels(size: usize, level: Option<u8>, charging: bool, connected: bool) -> Vec<u32> {
+#[derive(Clone, Copy, PartialEq)]
+enum Glyph {
+    Mouse,
+    Headset,
+}
+
+/// Windows 11 style: a thin, single-colour battery over the whole width, and a
+/// small device badge (mouse or headset) cut into its lower left corner with a
+/// clear gap around it, like the badges on Windows' own tray icons. The badge
+/// tells the mouse and headset icons apart without squeezing the battery.
+fn battery_pixels(size: usize, level: Option<u8>, charging: bool, connected: bool, glyph: Glyph) -> Vec<u32> {
     let n = size as f32;
     let (ink, fill) = colors(level, charging);
-    let stroke = (n / 14.0).max(1.25);
+    let stroke = (n / 16.0).max(1.0);
     let gap = (n / 16.0).max(1.0);
-    let cap_w = (n * 0.09).max(1.5);
-    let (hx, hy) = ((n - cap_w - 2.0) / 2.0, n * 0.27);
-    let (cx, cy) = (1.0 + hx, n / 2.0);
-    let r = (n * 0.12).max(1.5);
-    let frac = level.map(|b| (b as f32 / 100.0).clamp(0.0, 1.0)).unwrap_or(0.0);
-    // At least a sliver, so 3 % is still visible.
-    let frac = if level.is_some() { frac.max(0.08) } else { 0.0 };
+    // Battery body and cap.
+    let cap_w = (n * 0.08).max(1.4);
+    let (bl, br) = (n * 0.06, n - cap_w - n * 0.03);
+    let (hx, hy) = ((br - bl) / 2.0, n * 0.23);
+    let (cx, cy) = (bl + hx, n * 0.34);
+    let r = (n * 0.11).max(1.5);
+    let frac = level.map(|b| (b as f32 / 100.0).clamp(0.0, 1.0).max(0.08)).unwrap_or(0.0);
     let inner_l = cx - hx + stroke + gap;
     let inner_r = cx + hx - stroke - gap;
     let fill_r = inner_l + (inner_r - inner_l) * frac;
+    // Badge in the lower left corner, big enough to read at 16 px; the crop
+    // around it is one pixel wider than the badge.
+    let (bx, by, br_) = match glyph {
+        Glyph::Mouse => (n * 0.2, n * 0.72, n * 0.25),
+        Glyph::Headset => (n * 0.27, n * 0.74, n * 0.28),
+    };
     let alpha = if connected { 1.0 } else { 0.45 };
     let mut px = vec![0u32; size * size];
     for y in 0..size {
         for x in 0..size {
             let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
             let d = rrect(fx, fy, cx, cy, hx, hy, r);
-            let ring = (0.5 - ((d + stroke / 2.0).abs() - stroke / 2.0)).clamp(0.0, 1.0) * alpha;
-            let capd = rrect(fx, fy, cx + hx + cap_w / 2.0, cy, cap_w / 2.0, hy * 0.45, cap_w * 0.45);
-            let cap = (0.5 - capd).clamp(0.0, 1.0) * alpha * if fx > cx + hx { 1.0 } else { 0.0 };
+            let ring = (0.5 - ((d + stroke / 2.0).abs() - stroke / 2.0)).clamp(0.0, 1.0);
+            let capd = rrect(fx, fy, cx + hx + cap_w / 2.0, cy, cap_w / 2.0, hy * 0.42, cap_w * 0.4);
+            let cap = if fx > cx + hx { (0.5 - capd).clamp(0.0, 1.0) } else { 0.0 };
             let inside = (-(d + stroke + gap) + 0.5).clamp(0.0, 1.0);
-            let level_a = ((fill_r - fx) + 0.5).clamp(0.0, 1.0);
-            let body = inside * level_a;
-            let line = ring.max(cap);
+            let body = if level.is_some() { inside * ((fill_r - fx) + 0.5).clamp(0.0, 1.0) } else { 0.0 };
+            // Clear the battery around the badge (the "crop").
+            let bd = rrect(fx, fy, bx, by, br_, br_, br_ * 0.6);
+            let keep = (bd - gap + 0.5).clamp(0.0, 1.0);
+            let battery_line = ring.max(cap) * keep;
+            let body = body * keep;
+            let sign = match glyph {
+                Glyph::Mouse => {
+                    // Mouse from above: a pill with a wheel slit.
+                    let (mhx, mhy) = (n * 0.15, n * 0.25);
+                    let md = rrect(fx, fy, bx, by, mhx, mhy, mhx);
+                    let outline = (0.5 - ((md + stroke / 2.0).abs() - stroke / 2.0)).clamp(0.0, 1.0);
+                    let slit = if (fx - bx).abs() < stroke / 2.0 + 0.5 && fy > by - mhy && fy < by - mhy * 0.25 {
+                        (0.5 - ((fx - bx).abs() - stroke / 2.0)).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    outline.max(slit)
+                }
+                Glyph::Headset => {
+                    // Headband arc and two solid ear cups, wider than the band.
+                    let (hcy, hr) = (by - n * 0.03, n * 0.19);
+                    let dist = ((fx - bx).powi(2) + (fy - hcy).powi(2)).sqrt();
+                    let band = if fy <= hcy + 0.5 { (0.5 - ((dist - hr).abs() - stroke / 2.0)).clamp(0.0, 1.0) } else { 0.0 };
+                    let cup = |ccx: f32| (0.5 - rrect(fx, fy, ccx, hcy + n * 0.1, n * 0.08, n * 0.13, n * 0.06)).clamp(0.0, 1.0);
+                    band.max(cup(bx - hr)).max(cup(bx + hr))
+                }
+            };
+            let line = battery_line.max(sign) * alpha;
+            let a = line.max(body);
+            if a > 0.0 {
+                px[y * size + x] = pixel(if body > line { fill } else { ink }, a);
+            }
+        }
+    }
+    px
+}
+
+/// Headphones: a headband and two ear cups that fill up with the battery level.
+fn headset_pixels(size: usize, level: Option<u8>, connected: bool) -> Vec<u32> {
+    let n = size as f32;
+    let (ink, fill) = colors(level, false);
+    let stroke = (n / 12.0).max(1.4);
+    let alpha = if connected { 1.0 } else { 0.45 };
+    let (cx, band_cy, band_r) = (n / 2.0, n * 0.54, n * 0.37);
+    let (cup_hx, cup_hy, cup_cy) = (n * 0.17, n * 0.23, n * 0.68);
+    let cups = [cx - band_r + cup_hx * 0.35, cx + band_r - cup_hx * 0.35];
+    let frac = level.map(|b| (b as f32 / 100.0).clamp(0.0, 1.0).max(0.12)).unwrap_or(0.0);
+    let gap = 0.0;
+    let inner_top = cup_cy - cup_hy + stroke + gap;
+    let inner_bottom = cup_cy + cup_hy - stroke - gap;
+    let fill_top = inner_bottom - (inner_bottom - inner_top) * frac;
+    let mut px = vec![0u32; size * size];
+    for y in 0..size {
+        for x in 0..size {
+            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+            // Upper half of a ring for the headband, down to the cups.
+            let dist = ((fx - cx).powi(2) + (fy - band_cy).powi(2)).sqrt();
+            let band = if fy <= band_cy + 0.5 { (0.5 - ((dist - band_r).abs() - stroke / 2.0)).clamp(0.0, 1.0) } else { 0.0 };
+            let mut ring: f32 = band;
+            let mut body: f32 = 0.0;
+            for &ccx in &cups {
+                let d = rrect(fx, fy, ccx, cup_cy, cup_hx, cup_hy, cup_hx * 0.8);
+                ring = ring.max((0.5 - ((d + stroke / 2.0).abs() - stroke / 2.0)).clamp(0.0, 1.0));
+                let inside = (-(d + stroke + gap) + 0.5).clamp(0.0, 1.0);
+                body = body.max(inside * ((fy - fill_top) + 0.5).clamp(0.0, 1.0));
+            }
+            let line = ring * alpha;
+            let body = if level.is_some() { body } else { 0.0 };
             let a = line.max(body);
             if a > 0.0 {
                 px[y * size + x] = pixel(if body > line { fill } else { ink }, a);
@@ -622,4 +833,3 @@ unsafe fn pixels_to_icon(size: usize, px: &[u32]) -> HICON {
     DeleteObject(mask);
     icon
 }
-

@@ -42,7 +42,8 @@ LightMouse speichert alles **direkt im Speicher der Maus**. Das Fenster öffnest
 - 🌙 **Ruhezustand**: LEDs aus, gedimmt oder weiter leuchten, sobald die Maus eine einstellbare Zeit (10 s bis 5 min) nicht berührt wird
 - 🗂️ **5 Onboard-Profile**: ein- und ausschalten, umbenennen, auf Werkseinstellung zurücksetzen
 - 🔁 **Automatischer Profilwechsel**: Programm im Vordergrund → passendes Profil (z. B. `valorant.exe` → Profil 2)
-- 🔋 **Mini-Tray** (optional): Akkustand als Symbol (Akku oder Maus, ohne Zahlen), Profilmenü, Warnung bei 15 % und 5 %, Autostart
+- 🔋 **Mini-Tray** (optional): Akkustand im Windows-Stil, ohne Zahlen, mit kleinem Maus- bzw. Headset-Abzeichen, Profilmenü, Warnung bei 15 % und 5 %, Autostart
+- 🎧 **Headset-Akku**: eigenes Tray-Symbol für 2,4-GHz-Headsets am Megawin-Dongle `0E6A:0110` (Attack Shark L90; der Dongle steckt auch in AULA G7, ABKO MR600 u. a.). Nur gelesen, nie geschrieben.
 - 🐍 **Razer Viper V3** (Pro, Pro SE, HyperSpeed): DPI-Stufen bis 35 000, Abfragerate bis 8000 Hz, Akku, Schlafzeit
 - 🎨 Hell, Dunkel oder System, mit Kreis-Übergang · 🌍 Deutsch, English, Türkçe
 
@@ -78,6 +79,7 @@ lightmouse.exe --uninstall  entfernt eine installierte Kopie
 | `src/profile.rs` | Codec für Onboard-Profile (Format 5), Makros, CRC          |
 | `src/device.rs`  | sichere Lese- und Schreibvorgänge mit Rollback, Geräteauswahl |
 | `src/razer.rs`   | Razer-Protokoll (Viper V3)                                 |
+| `src/headset.rs` | Headset-Akku über den 2,4-GHz-Dongle                       |
 | `src/setup.rs`   | Installer, Deinstallation, Portable-Modus                  |
 | `src/tray.rs`    | Tray, Akku-Symbol, Profilwechsel pro Programm              |
 | `ui/`            | Oberfläche (HTML/CSS/JS, in die exe eingebettet)           |

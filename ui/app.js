@@ -27,8 +27,8 @@
 
   // ------------------------------------------------------------------ state
   var S = {
-    cfg: { theme: 'system', lang: 'system', tray: true, autostart: false, battery_warn: true, auto_switch: true, rules: [], fallback_profile: 1, welcomed: false, tray_icon: 'battery' },
-    version: '', mode: '', connected: null, unsupported: null, link: true, status: null,
+    cfg: { theme: 'system', lang: 'system', tray: true, autostart: false, battery_warn: true, auto_switch: true, rules: [], fallback_profile: 1, welcomed: false, tray_icon: 'battery', headset: true },
+    version: '', mode: '', headset: null, connected: null, unsupported: null, link: true, status: null,
     profiles: [], editing: null, page: 'dpi', layer: 'buttons', selBtn: null, selStage: null, tab: null,
     recordDelays: true
   };
@@ -425,6 +425,30 @@
     $('battery-text').textContent = b == null ? t('battery.unknown') : (S.status.charging ? t('battery.charging', { level: b }) : t('battery.level', { level: b }));
     $('link-text').textContent = !S.link ? t('link.sleep') : (S.status.wired ? t('link.usb') : t(caps().vendor === 'razer' ? 'link.hyperspeed' : 'link.wireless'));
   }
+
+  // Headset on a 2.4 GHz dongle: read on start and every 30 s while the window is open.
+  function updateHeadsetCard() {
+    var hs = S.headset, card = $('headset-card');
+    card.hidden = !hs;
+    if (!hs) return;
+    $('hs-name').textContent = hs.name;
+    $('hs-dot').className = 'dot ' + (hs.connected ? 'on' : 'sleep');
+    var b = hs.connected ? hs.battery : null;
+    var fill = $('hs-fill');
+    fill.style.width = (b == null ? 0 : b) + '%';
+    fill.className = b != null && b <= 15 ? 'low' : '';
+    $('hs-text').textContent = !hs.connected ? t('headset.off') : (b == null ? t('battery.unknown') : t('battery.level', { level: b }));
+    $('hs-link').textContent = t('headset.link');
+  }
+  function pollHeadset() {
+    if (document.hidden) return;
+    lm.call('headset').then(function (hs) {
+      var had = !!S.headset;
+      S.headset = hs; updateHeadsetCard();
+      if (had !== !!hs && S.page === 'settings') render();
+    }).catch(function () {});
+  }
+  setInterval(pollHeadset, 30000);
 
   function updateHeader() {
     var titles = { dpi: 'page.dpi', buttons: 'page.buttons', lighting: 'page.lighting', profiles: 'page.profiles', settings: 'page.settings' };
@@ -1378,9 +1402,11 @@
     function preview(kind) {
       var s = el('svg', { viewBox: '0 0 24 24', class: 'tray-preview', 'aria-hidden': 'true' });
       if (kind === 'battery') {
-        s.appendChild(el('rect', { x: '2', y: '7', width: '18', height: '10', rx: '2.5', class: 'tp-line' }));
-        s.appendChild(el('rect', { x: '20.5', y: '10', width: '2', height: '4', rx: '1', class: 'tp-fill' }));
-        s.appendChild(el('rect', { x: '4', y: '9', width: String(Math.max(1.2, 14 * level / 100)), height: '6', rx: '1', class: 'tp-fill' }));
+        // Same layout as the tray: battery on top, small mouse badge below on the left.
+        s.appendChild(el('rect', { x: '2', y: '3', width: '18', height: '11', rx: '2.5', class: 'tp-line' }));
+        s.appendChild(el('rect', { x: '20.5', y: '6.5', width: '1.8', height: '4', rx: '0.9', class: 'tp-fill' }));
+        s.appendChild(el('rect', { x: '4', y: '5', width: String(Math.max(1.2, 14 * level / 100)), height: '7', rx: '1', class: 'tp-fill' }));
+        s.appendChild(el('rect', { x: '3', y: '15', width: '5', height: '8', rx: '2.5', class: 'tp-line tp-badge' }));
       } else {
         s.appendChild(el('rect', { x: '6.5', y: '2', width: '11', height: '20', rx: '5.5', class: 'tp-line' }));
         s.appendChild(el('path', { d: 'M12 2.5v5', class: 'tp-line' }));
@@ -1428,7 +1454,9 @@
       row(t('settings.tray'), t('settings.tray.hint'), toggle(c.tray, function (v) { c.tray = v; if (!v) c.autostart = false; saveConfig().then(render); }, t('settings.tray'))),
       row(t('settings.autostart'), t('settings.autostart.hint'), toggle(c.autostart && c.tray, function (v) { c.autostart = v; saveConfig(); }, t('settings.autostart'), !c.tray)),
       row(t('settings.battery'), t('settings.battery.hint'), toggle(c.battery_warn, function (v) { c.battery_warn = v; saveConfig(); }, t('settings.battery'), !c.tray)),
-      row(t('settings.trayicon'), t('settings.trayicon.hint'), trayIconPicker(c))));
+      row(t('settings.trayicon'), t('settings.trayicon.hint'), trayIconPicker(c)),
+      row(t('settings.headset'), S.headset ? t('settings.headset.hint', { name: S.headset.name }) : t('settings.headset.none'),
+        toggle(c.headset && c.tray, function (v) { c.headset = v; saveConfig(); }, t('settings.headset'), !c.tray))));
     f.appendChild(bg);
 
     var ghub = h('button', { type: 'button', class: 'btn' }, icon('ext'), t('ghub.open'));
@@ -1485,6 +1513,7 @@
     placeIndicator(false);
     render();
     requestAnimationFrame(function () { lm.call('ready'); });
+    pollHeadset();
     return loadAll();
   });
   addEventListener('resize', function () { placeIndicator(false); });
@@ -1517,7 +1546,7 @@
     }
     var cfg = null;
     var handlers = {
-      init: function () { return { config: cfg || S.cfg, version: '1.1.1', mode: 'installed' }; },
+      init: function () { return { config: cfg || S.cfg, version: '1.2.0', mode: 'installed' }; },
       status: function () {
         if (razer) return { name: 'Razer Viper V3 Pro', wired: false, battery: 64, charging: false, firmware: 'v1.3', onboard: true, current: 1, dpi_now: 800,
           caps: { vendor: 'razer', profiles: false, buttons: false, lighting: false, dpi_min: 100, dpi_max: 35000, dpi_step: 50, stages: 5, rates: [125, 250, 500, 1000, 2000, 4000, 8000], sleep_min: 60, sleep_max: 900 } };
@@ -1530,6 +1559,7 @@
       reset_profile: function () { return JSON.parse(JSON.stringify(profiles)); },
       set_config: function (a) { cfg = a; return a; },
       running_apps: function () { return [{ exe: 'valorant.exe', title: 'VALORANT' }, { exe: 'chrome.exe', title: 'Google Chrome' }, { exe: 'code.exe', title: 'Visual Studio Code' }]; },
+      headset: function () { return { name: 'Attack Shark L90', connected: true, battery: 85, millivolts: 3796 }; },
       chrome: function () { return null; }, ready: function () { return null; }, open_url: function () { return null; }
     };
     return function (s) {

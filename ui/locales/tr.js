@@ -314,7 +314,7 @@ I18n.register("tr", {
   "time.min": "{n} dk",
   "time.minsec": "{m} dk {s} sn",
   "settings.trayicon": "Bildirim alanı simgesi",
-  "settings.trayicon.hint": "Pil seviyesini rakamsız bir doluluk olarak gösterir. Tam değer ipucunda yazar.",
+  "settings.trayicon.hint": "Pili Windows simgesi gibi, rakamsız gösterir. Küçük bir fare işareti onu kulaklıktan ayırır.",
   "trayicon.battery": "Pil",
   "trayicon.mouse": "Fare",
   "about.mode.portable": "Taşınabilir sürüm: ayarlar exe'nin yanındaki LightMouse-data klasöründe durur.",
@@ -324,5 +324,10 @@ I18n.register("tr", {
   "err.unsupported": "Bu fare bunu yapamaz.",
   "device.connection": "Ba\u011flant\u0131",
   "device.battery": "Pil",
-  "device.firmware": "Yazılım"
+  "device.firmware": "Yazılım",
+  "headset.off": "kapalı veya şarjda",
+  "headset.link": "2,4 GHz",
+  "settings.headset": "Bildirim alanında kulaklık pili",
+  "settings.headset.hint": "{name} için ikinci simge: küçük kulaklık işaretli pil, rakamsız.",
+  "settings.headset.none": "Attack Shark L90 gibi 2,4 GHz alıcılı kulaklıklar için. Şu an takılı değil."
 }, { name: "Türkçe" });

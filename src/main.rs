@@ -12,6 +12,7 @@
 
 mod config;
 mod device;
+mod headset;
 mod hidpp;
 mod profile;
 mod razer;

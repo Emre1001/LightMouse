@@ -314,7 +314,7 @@ I18n.register("en", {
   "time.min": "{n} min",
   "time.minsec": "{m} min {s} s",
   "settings.trayicon": "Notification area icon",
-  "settings.trayicon.hint": "Shows the battery as a fill level, without digits. The exact number is in the tooltip.",
+  "settings.trayicon.hint": "Shows the battery like a Windows icon, without digits. A small mouse badge tells it apart from the headset.",
   "trayicon.battery": "Battery",
   "trayicon.mouse": "Mouse",
   "about.mode.portable": "Portable version: settings are kept in the LightMouse-data folder next to the exe.",
@@ -324,5 +324,10 @@ I18n.register("en", {
   "err.unsupported": "This mouse cannot do that.",
   "device.connection": "Connection",
   "device.battery": "Battery",
-  "device.firmware": "Firmware"
+  "device.firmware": "Firmware",
+  "headset.off": "off or charging",
+  "headset.link": "2.4 GHz",
+  "settings.headset": "Headset battery in the notification area",
+  "settings.headset.hint": "A second icon for {name}: battery with a small headset badge, no digits.",
+  "settings.headset.none": "For headsets on a 2.4 GHz dongle such as the Attack Shark L90. None is plugged in right now."
 }, { name: "English" });

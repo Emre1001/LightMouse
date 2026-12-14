@@ -160,6 +160,8 @@ pub fn run() {
                         }
                         Err(e) => reply(false, json!(e.to_string())),
                     },
+                    // One GET_REPORT on the headset dongle; no dongle means no I/O at all.
+                    "headset" => reply(true, json!(crate::headset::read())),
                     "running_apps" => {
                         let apps: Vec<Value> = win::running_apps().into_iter().map(|(exe, title)| json!({ "exe": exe, "title": title })).collect();
                         reply(true, json!(apps));

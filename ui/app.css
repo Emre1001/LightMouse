@@ -646,6 +646,7 @@ svg { flex-shrink: 0; }
 .tray-preview { width: 24px; height: 24px; }
 .tray-preview .tp-line { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; }
 .tray-preview .tp-fill { fill: currentColor; }
+.tray-preview .tp-badge { stroke-width: 1.4; }
 .tray-opt[aria-checked="true"] .tray-preview .tp-fill { fill: var(--accent); }
 
 /* Razer: device card with the drawing */
@@ -655,3 +656,6 @@ svg { flex-shrink: 0; }
 .device-facts { display: grid; grid-template-columns: max-content 1fr; gap: 6px 18px; margin: 0; font-size: 13px; }
 .device-facts dt { color: var(--text-muted); }
 .device-facts dd { margin: 0; color: var(--text); }
+
+.headset-card { margin-top: 8px; }
+.device-card[hidden] { display: none; }

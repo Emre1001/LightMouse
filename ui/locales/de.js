@@ -314,7 +314,7 @@ I18n.register("de", {
   "time.min": "{n} min",
   "time.minsec": "{m} min {s} s",
   "settings.trayicon": "Symbol im Infobereich",
-  "settings.trayicon.hint": "Zeigt den Akkustand als Füllstand, ohne Zahlen. Die genaue Zahl steht im Tooltip.",
+  "settings.trayicon.hint": "Zeigt den Akkustand wie ein Windows-Symbol, ohne Zahlen. Ein kleines Maus-Zeichen unterscheidet es vom Headset.",
   "trayicon.battery": "Akku",
   "trayicon.mouse": "Maus",
   "about.mode.portable": "Portable-Version: Einstellungen liegen im Ordner LightMouse-data neben der exe.",
@@ -324,5 +324,10 @@ I18n.register("de", {
   "err.unsupported": "Das kann diese Maus nicht.",
   "device.connection": "Verbindung",
   "device.battery": "Akku",
-  "device.firmware": "Firmware"
+  "device.firmware": "Firmware",
+  "headset.off": "aus oder lädt",
+  "headset.link": "2,4 GHz",
+  "settings.headset": "Headset-Akku im Infobereich",
+  "settings.headset.hint": "Eigenes Symbol für {name}: Akku mit kleinem Headset-Zeichen, ohne Zahlen.",
+  "settings.headset.none": "Für Headsets am 2,4-GHz-Dongle wie das Attack Shark L90. Gerade ist keins eingesteckt."
 }, { name: "Deutsch" });

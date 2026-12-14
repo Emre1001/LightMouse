@@ -1,6 +1,6 @@
 [package]
 name = "lightmouse"
-version = "1.1.1"
+version = "1.2.0"
 edition = "2021"
 description = "Lightweight control panel for the Logitech G502 X PLUS and Razer Viper V3"
 license = "AGPL-3.0-or-later"
@@ -13,11 +13,13 @@ serde_json = "1"
 tao = { version = "0.38", default-features = false, features = ["rwh_06"] }
 wry = { version = "0.58", default-features = false, features = ["os-webview", "devtools"] }
 windows-sys = { version = "0.59", features = [
+  "Win32_Devices_HumanInterfaceDevice",
   "Win32_Foundation",
   "Win32_Graphics_Dwm",
   "Win32_Graphics_Gdi",
   "Win32_Globalization",
   "Win32_Security",
+  "Win32_Storage_FileSystem",
   "Win32_System_LibraryLoader",
   "Win32_System_Registry",
   "Win32_System_Threading",
